@@ -4359,30 +4359,6 @@ void TestLatencyCaches(ID3D12Device *device)
 	Require(DX12PreSkinBindingCacheUtils::TryLoad(&cache, bindingsKey,
 		nullptr, nullptr, nullptr, nullptr, &foundAny), "newest entries do not flush the prior working set");
 
-	ComPtr<ID3D12DescriptorHeap> heap;
-	const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-		1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-	Check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap)));
-	using Mirrors = DX12DrawSrvReplacementUtils;
-	Mirrors::ClearDrawSrvMirrorCache();
-	const UINT64 reload = DX12ModGetReloadGenerationFast();
-	Require(Mirrors::NoteDrawSrvMirrorPlanSighting(reload, 1, 0) == 1 &&
-		Mirrors::NoteDrawSrvMirrorPlanSighting(reload, 1, 0) == 1 &&
-		Mirrors::NoteDrawSrvMirrorPlanSighting(reload, 1, 1) == DrawSrvMirrorPromotionSightings,
-		"mirror promotion requires reuse across presents, including when the first present is zero");
-	Require(Mirrors::NoteDrawSrvMirrorPlanSighting(reload + 1, 1, 1) == 1,
-		"mirror promotion sightings reset with the reload generation");
-	Mirrors::ClearDrawSrvMirrorCache();
-	const std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> tables{heap->GetGPUDescriptorHandleForHeapStart()};
-	for (UINT64 i = 1; i <= MaxDrawSrvMirrorCacheEntries + 1; ++i)
-		Mirrors::StoreDrawSrvMirrorCache(reload, i, heap.Get(), tables);
-	ComPtr<ID3D12DescriptorHeap> foundHeap;
-	std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> handles;
-	Require(!Mirrors::TryGetDrawSrvMirrorCache(reload, 1, 1, foundHeap.GetAddressOf(), &handles) &&
-		Mirrors::TryGetDrawSrvMirrorCache(reload, 2, 1, foundHeap.GetAddressOf(), &handles) &&
-		foundHeap.Get() == heap.Get() && handles.size() == 1 && handles[0].ptr == tables[0].ptr,
-		"full mirror cache evicts only the oldest heap and preserves matching descriptor handles");
-	Mirrors::ClearDrawSrvMirrorCache();
 }
 
 void TestLatencyCommandRouting(ID3D12Device *device)
@@ -5852,6 +5828,7 @@ void TestCallerInputLayout(ID3D12Device *device, LayoutPipelinePath pipelinePath
 
 void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 {
+	const bool previousReservation = DX12DirectDraw::reserveSlotsAtCreation.exchange(true, std::memory_order_relaxed);
 	ComPtr<ID3D12Device> wrappedDevice = device;
 	void *pointer = wrappedDevice.Detach();
 	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &pointer), "graphics device wrapper");
@@ -6084,21 +6061,10 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 				draw.orderedSrvPatches ? draw.orderedSrvPatches->size() : 0);
 	}
 	Require(selected, "metadata selects the replacement and absent optional bindings preserve it");
-	auto firstIndexed = replacement.draws[0];
-	auto secondIndexed = replacement.draws[1];
-	firstIndexed.indexed = secondIndexed.indexed = true;
-	DX12OrderedDrawBatch firstBatch, promotedBatch, reusedBatch;
-	Require(DX12ModPrepareOrderedDrawBatch(native, replacement, firstIndexed, secondIndexed, firstBatch) &&
-		firstBatch.tables[0].size() == 1 && firstBatch.tables[1].size() == 1 &&
-		firstBatch.tables[0][0].ptr != firstBatch.tables[1][0].ptr,
-		"prepare the distinct textures as two versions in one heap");
-	DX12RuntimeState::IncrementPresentCount(0);
-	Require(DX12ModPrepareOrderedDrawBatch(native, replacement, firstIndexed, secondIndexed, promotedBatch) &&
-		DX12ModPrepareOrderedDrawBatch(native, replacement, firstIndexed, secondIndexed, reusedBatch) &&
-		promotedBatch.heap == reusedBatch.heap &&
-		promotedBatch.tables[0][0].ptr == reusedBatch.tables[0][0].ptr &&
-		promotedBatch.tables[1][0].ptr == reusedBatch.tables[1][0].ptr,
-		"an unchanged pair reuses both table versions without copying descriptors");
+	auto indexedPair = replacement.draws;
+	indexedPair[0].indexed = indexedPair[1].indexed = true;
+	Require(bool(DX12PrepareDirectDrawGroup(native, indexedPair)),
+		"prepare the original and replacement textures in one direct batch");
 	DX12IaReplacementExecutorCallbacks callbacks{};
 	callbacks.drawInstanced = [](ID3D12GraphicsCommandList *list, UINT count, UINT instances, UINT start, UINT first) {
 		const D3D12_VIEWPORT viewport{static_cast<float>(start / 3),0,1,1,0,1};
@@ -6106,7 +6072,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 		list->DrawInstanced(count, instances, start, first);
 	};
 	const auto original = DX12IaDrawInvocation::ForDrawInstanced(3, 1, 0, 0);
-	DX12IaReplacementDrawExecutor(native, callbacks).ExecuteReplacementDraws(replacement, {}, &original, true);
+	DX12IaReplacementDrawExecutor(native, callbacks).ExecuteReplacementDraws(replacement, {}, &original);
 	DX12ModIaReplacement limitedDraws;
 	Require(RunNamedCommandList(device, native, L"CommandListLimitedDraw", &limitedDraws, nullptr) &&
 		limitedDraws.draws.size() == 1, "nested draw-only lists preserve shader admission when compiling static plans");
@@ -6116,7 +6082,6 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 		!blendPasses.draws[2].callerPipeline && blendPasses.draws[0].blendFactorMask == 5,
 		"INI caller scopes attach blend state only to their own draws");
 	DX12IaReplacementDrawExecutor(native, callbacks).ExecuteReplacementDraws(blendPasses, {}, &original);
-	DX12ModFlushDrawSrvReplacement(native);
 	// Use the normal draw preparation and replay, with the callback above
 	// assigning a separate one-pixel viewport to each draw's start vertex.
 	const D3D12_RECT orderedScissor{5,0,9,1};
@@ -6210,6 +6175,7 @@ void TestOrderedGraphicsSrv(ID3D12Device *device, bool dimensionMatch = false)
 		TestTextureSubresourceMatching(device, wrappedDevice.Get(), pipeline.Get(), root.Get(), shaderInfo.ps);
 	else
 		TestDrawOverrideGate(wrappedDevice.Get(), pipeline.Get(), root.Get(), visible.Get(), shaderInfo.ps);
+	DX12DirectDraw::reserveSlotsAtCreation.store(previousReservation, std::memory_order_relaxed);
 }
 
 void TestNativePaletteUploads(ID3D12Device *device)

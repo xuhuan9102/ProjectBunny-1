@@ -260,11 +260,10 @@ void TestSparseDrawScene(ID3D12Device *device)
 		if (directCaller) {
 			Bunny::IniDocument gates;
 			Require(gates.Parse(L"[DX12Gates]\ndescriptor_logical=0\ndescriptor_mirror=0\n"
-				L"mod_draw_srv_legacy=0\nmod_draw_srv_direct=1\nmod_draw_srv_direct_strict=1\n"), "parse direct-only gates");
+				L"mod_draw_srv_direct=1\nmod_draw_srv_direct_strict=1\n"), "parse direct-only gates");
 			DX12StageGates::Configure(gates, false, true);
 			Require(!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorLogical) &&
 				!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorMirror) &&
-				!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvLegacy) &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) &&
 				DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvStrict), "direct SRV bindings can run with both ledgers off");
 			constexpr auto replacement = DX12HotPathState::FLAG_DRAW_SRV_SLOT_REPLACEMENT;
@@ -401,9 +400,8 @@ void TestSparseDrawScene(ID3D12Device *device)
 							largeGroup.draws.size() == 2, "record a pair with distinct texture bindings");
 						const auto second = largeGroup.draws.back();
 						largeGroup.draws.resize(128, second);
-						DX12OrderedDrawBatch batch;
-						Require(DX12ModPrepareDirectDrawGroup(native, largeGroup, 0, largeGroup.draws.size(), batch) &&
-							static_cast<bool>(batch.direct), "prepare a 128-draw direct batch with both texture bindings");
+						Require(bool(DX12PrepareDirectDrawGroup(native, largeGroup.draws)),
+							"prepare a 128-draw direct batch with both texture bindings");
 					}
 				}
 				if (validate) {

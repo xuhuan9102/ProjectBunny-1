@@ -1219,7 +1219,6 @@ bool DX12ClearNamedComputeBuffer(ID3D12Device *device, ID3D12GraphicsCommandList
 	Retain(list, session, resource);
 	lock.unlock();
 
-	DX12ModFlushDrawSrvReplacement(list);
 	SavedComputeBindings saved(*state, SavedComputeBindings::Scope::DescriptorHeaps);
 	DX12InternalReplayScope replay;
 	constexpr auto uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -3219,7 +3218,6 @@ static bool RunComputeWithNativeTables(ID3D12Device *device, ID3D12GraphicsComma
 		return false;
 	bindingLock.unlock();
 
-	DX12ModFlushDrawSrvReplacement(list);
 	SavedComputeBindings saved(state, SavedComputeBindings::Scope::ComputePipeline);
 	DX12InternalReplayScope internalReplay;
 	std::vector<D3D12_RESOURCE_BARRIER> before, after;
@@ -3418,7 +3416,6 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 			DX12RetainRecordedPipelineObject(list, state, state->samplerHeap);
 	}
 	bindingLock.unlock();
-	DX12ModFlushDrawSrvReplacement(list);
 	SavedComputeBindings saved(*state);
 	DX12InternalReplayScope internalReplay;
 	ComputeParameterBuffer parameterBuffer;

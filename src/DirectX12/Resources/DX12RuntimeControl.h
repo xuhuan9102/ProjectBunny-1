@@ -128,8 +128,8 @@ public:
 		if (ConfigLoaded && !NativePassthrough)
 			Config.Ini().GetBool(L"System", L"hunting_hud_only", &huntingHudOnly);
 		DX12RuntimeState::huntingHudOnly.store(huntingHudOnly, std::memory_order_relaxed);
-		bool reserveDirectSRV = false;
-		if (ConfigLoaded && !NativePassthrough)
+		bool reserveDirectSRV = ConfigLoaded && !NativePassthrough && !huntingHudOnly;
+		if (reserveDirectSRV)
 			Config.Ini().GetBool(L"System", L"reserve_direct_draw_slots", &reserveDirectSRV);
 		DX12DirectDraw::reserveSlotsAtCreation.store(reserveDirectSRV, std::memory_order_relaxed);
 		DX12DirectDraw::nextHeapReservation.store(DX12DirectDraw::MinimumReservation, std::memory_order_relaxed);

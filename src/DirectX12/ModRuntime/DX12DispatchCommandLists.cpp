@@ -387,7 +387,6 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 				break;
 			DX12InternalReplayScope replay;
 			DX12ModRestorePreSkinningUavReplacement(list);
-			DX12ModFlushDrawSrvReplacement(list);
 			const bool hasWork = groups[0] && groups[1] && groups[2];
 			if (hasWork)
 				OrderCallerUavs(list);

@@ -942,13 +942,29 @@ DX12DirectDrawPassLayout DX12GetDirectDrawPassLayout(ID3D12PipelineState *pipeli
 	return entry.layout;
 }
 
+bool DX12QueueDirectDrawView(const DX12CurrentShaderResourceBinding &binding,
+	const std::shared_ptr<const DX12TextureView> &view, const std::wstring &name,
+	std::shared_ptr<DX12DirectDrawPatchList> &patches)
+{
+	if (!view || binding.rootDescriptor || !binding.tableHeap || !binding.tableGpuStart.ptr)
+		return false;
+	Patch patch;
+	patch.binding = binding;
+	patch.replacementCpu = view->cpu;
+	patch.replacementViewFormat = view->desc.Format;
+	patch.textureView = view;
+	patch.resourceName = name;
+	StoreDirectDrawTexturePatch(patches, std::move(patch),
+		DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::RepeatRecordingWork));
+	return true;
+}
+
 bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const Bunny::CommandListTarget &target, const std::wstring &resourceName, UINT64 generation,
 	std::shared_ptr<DX12DirectDrawPatchList> &patches)
 {
 	const bool repeatWork = DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::RepeatRecordingWork);
-	// A failed first assignment still creates an empty ordered snapshot,
-	// which is distinct from using shared replacement bindings.
+	// Keep an ordered snapshot even when the first assignment fails.
 	if (repeatWork || !patches)
 		DX12WriteDirectDrawPatches(patches);
 	DX12_PROF_STAGE_SCOPE(DirectDrawQueueTextureByLayout);
@@ -1225,14 +1241,19 @@ ComPtr<ID3D12Resource> DX12AuditAcquireRecordedStreamBuffer(ID3D12Device *device
 }
 #endif
 
-bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	std::span<const DX12DirectDrawPatches> patches, DX12OrderedDrawBatch &batch)
+using DirectDrawPatches = std::span<const DX12ModIaReplacement::DrawSrvTablePatch>;
+
+static std::shared_ptr<const DX12DirectDrawBatch> PrepareDirectDrawBatch(
+	ID3D12GraphicsCommandList *list, std::span<const DirectDrawPatches> patches)
 {
 	DX12_PROF_STAGE_SCOPE(DrawSrvPrepareDirectBatch);
 	const auto reject = [](const char *counter) {
 		CountDirectDrawRejection(counter);
-		return false;
+		return std::shared_ptr<const DX12DirectDrawBatch>{};
 	};
+	if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+		!DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect))
+		return {};
 	if (!DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed))
 		return reject("Rm.DirectDrawSrvStartupDisabled");
 	if (DX12FrameAnalysisState::CapturesDraws() || DX12Mcp::Tracing.load(std::memory_order_relaxed))
@@ -1242,7 +1263,6 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 		return reject("Rm.DirectDrawSrvNoRuntimeState");
 	if (runtime->boundReplacement)
 		return reject("Rm.DirectDrawSrvShaderReplacement");
-	DX12ModFlushDrawSrvReplacement(list);
 	static thread_local CommandListBindingState snapshot;
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawSnapshotBindings);
@@ -1250,6 +1270,10 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 			!snapshot.cbvSrvUavHeap || !snapshot.graphicsRootSignature)
 			return reject("Rm.DirectDrawSrvMissingBindings");
 	}
+	ComPtr<ID3D12Device> device;
+	device.Attach(AcquireModDevice(list));
+	if (!device)
+		return {};
 	ComPtr<ReservedSrvSlots> reserved;
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawGetReservedSlots);
@@ -1263,7 +1287,7 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	std::vector<SlotKey> keys;
 	for (const auto &variant : patches) {
 		for (const auto &patch : variant) {
-			if (patch.compute || patch.binding.rootDescriptor ||
+			if (patch.binding.rootDescriptor ||
 				patch.binding.rootParameterIndex >= MaxRootParameters)
 				return reject("Rm.DirectDrawSrvUnsupportedBinding");
 			if (!patch.textureView)
@@ -1284,10 +1308,10 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 	if (keys.empty() || keys.size() > 64)
 		return reject("Rm.DirectDrawSrvInvalidSlotCount");
 	const UINT64 generation = DX12ModGetReloadGenerationFast();
-	auto pipeline = ResolveVariant(device, snapshot, keys, generation);
+	auto pipeline = ResolveVariant(device.Get(), snapshot, keys, generation);
 	if (!pipeline) {
 		DX12_PROF_COUNT("Rm.DirectDrawSrvVariantUnavailable");
-		return false;
+		return {};
 	}
 	auto result = std::make_shared<DX12DirectDrawBatch>();
 	result->pipeline = pipeline;
@@ -1303,7 +1327,7 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 			const auto patch = std::find_if(patches[draw].begin(), patches[draw].end(),
 				[&](const Patch &item) { return KeyFor(item) == slot.key; });
 			if (patch != patches[draw].end()) {
-				auto lease = reserved->Resolve(device, snapshot.cbvSrvUavHeap, *patch, handle);
+				auto lease = reserved->Resolve(device.Get(), snapshot.cbvSrvUavHeap, *patch, handle);
 				if (!lease)
 					return reject("Rm.DirectDrawSrvSlotUnavailable");
 				if (std::none_of(slotLeases.begin(), slotLeases.end(), [&](const auto &item) { return item.Get() == lease.Get(); }))
@@ -1322,12 +1346,41 @@ bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList 
 		DX12RetainRecordedPipelineObject(list, runtime, pipeline->root.Get());
 		DX12RetainRecordedPipelineObject(list, runtime, pipeline->pso.Get());
 	}
-	batch.direct = std::move(result);
 #ifdef PROJECTBUNNY_DX12_AUDIT
 	DX12DirectDraw::auditedBatches.fetch_add(1, std::memory_order_relaxed);
 #endif
 	DX12_PROF_COUNT("Rm.DirectDrawSrvBatches");
-	return true;
+	return result;
+}
+
+std::shared_ptr<const DX12DirectDrawBatch> DX12PrepareDirectDraw(
+	ID3D12GraphicsCommandList *list, const DX12ModIaReplacement::DrawCall &draw)
+{
+	if (!draw.orderedSrvPatches || draw.orderedSrvPatches->empty() ||
+		draw.requiresCallerPipeline || draw.callerPipeline || draw.blendFactorMask)
+		return {};
+	const std::array<DirectDrawPatches, 1> patches{*draw.orderedSrvPatches};
+	return PrepareDirectDrawBatch(list, patches);
+}
+
+std::shared_ptr<const DX12DirectDrawBatch> DX12PrepareDirectDrawGroup(
+	ID3D12GraphicsCommandList *list, std::span<const DX12ModIaReplacement::DrawCall> draws)
+{
+	if (draws.size() < 2)
+		return {};
+	std::vector<DirectDrawPatches> patches;
+	patches.reserve(draws.size());
+	for (const auto &draw : draws) {
+		if (!draw.indexed || !draw.count || draw.autoCount || draw.fromCaller || draw.indirect ||
+			draw.requiresCallerPipeline || draw.callerPipeline || draw.blendFactorMask ||
+			draw.beforeOriginal != draws.front().beforeOriginal)
+			return {};
+		patches.emplace_back(draw.orderedSrvPatches ? DirectDrawPatches(*draw.orderedSrvPatches) : DirectDrawPatches{});
+	}
+	auto batch = PrepareDirectDrawBatch(list, patches);
+	if (batch && draws.size() > 2)
+		DX12_PROF_COUNT("Rm.DirectDrawGroups");
+	return batch;
 }
 
 #ifdef PROJECTBUNNY_DX12_AUDIT

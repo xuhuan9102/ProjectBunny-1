@@ -31,7 +31,6 @@
 	X(ModStaticSrv, mod_static_srv, Bit(Gate::ModExecute)) \
 	X(ModDrawSrv, mod_draw_srv, Bit(Gate::ModExecute)) \
 	X(ModDrawSrvDirect, mod_draw_srv_direct, Bit(Gate::ModDrawSrv)) \
-	X(ModDrawSrvLegacy, mod_draw_srv_legacy, Bit(Gate::ModDrawSrv)) \
 	X(ModDrawSrvStrict, mod_draw_srv_direct_strict, Bit(Gate::ModDrawSrvDirect)) \
 	X(DescriptorHeap, descriptor_heap, 0) \
 	X(DescriptorLogical, descriptor_logical, Bit(Gate::DescriptorHeap)) \
@@ -191,11 +190,9 @@ void Configure(const Ini &ini, bool huntingHudOnly, bool reload = false)
 		active |= MirrorContinuous;
 	else
 		active &= ~(Bit(Gate::ModPreskinApply) | Bit(Gate::ModPreskinPreload));
-	if (!logical || !mirror)
-		active &= ~Bit(Gate::ModDrawSrvLegacy);
 	if (!DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed))
 		active &= ~(Bit(Gate::ModDrawSrvDirect) | Bit(Gate::ModDrawSrvStrict));
-	if (!(active & (Bit(Gate::ModDrawSrvDirect) | Bit(Gate::ModDrawSrvLegacy))))
+	if (!(active & Bit(Gate::ModDrawSrvDirect)))
 		active &= ~Bit(Gate::ModDrawSrv);
 	if (mirror && (previouslyDeferred || (active & Bit(Gate::MirrorDeferCbv)) != 0))
 		active |= MirrorMayContainDeferredCbv;

@@ -1101,7 +1101,7 @@ bool TextureOverridesHaveDrawSrvReplacement(
 			if (!config.drawReplaceThisResource.empty() ||
 			    config.hasConditionalThisReplacement ||
 			    std::any_of(config.actions.begin(), config.actions.end(), [](const auto &action) {
-				    return action.preferDirectDrawBatch || (action.kind == Bunny::CommandListActionKind::SetShaderResource &&
+				    return action.batchDraws || (action.kind == Bunny::CommandListActionKind::SetShaderResource &&
 					    (action.target.stage == Bunny::CommandListShaderStage::Pixel || action.target.stage == Bunny::CommandListShaderStage::Vertex));
 			    }))
 				return true;

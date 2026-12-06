@@ -189,7 +189,7 @@ bool TextureOverrideMatchesIaBinding(
 		// the VM evaluates the shader condition or queues any draws.
 		if ((config.hasMatchIndexCount || config.hasMatchFirstIndex) &&
 			std::any_of(config.actions.begin(), config.actions.end(), [](const auto &action) {
-				return action.preferDirectDrawBatch;
+				return action.batchDraws;
 			}))
 			return true;
 		if (config.indexBufferResource.empty() &&

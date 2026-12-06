@@ -614,10 +614,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::Draw,
 					VertexCountPerInstance, StartVertexLocation, CanReadback());
 			const UINT64 drawFlags = DX12HotPathState::HookWorkFlags;
-			// A pending draw-SRV deferred restore forces the slow path so it
-			// flushes before this draw observes descriptor-heap state.
-			if (!(drawFlags & (DX12HotPathState::MASK_DRAW_WORK |
-					DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)) &&
+			if (!(drawFlags & DX12HotPathState::MASK_DRAW_WORK) &&
 			!((drawFlags & DX12HotPathState::FLAG_PRESENT_REPLACEMENT) &&
 				DX12ModPresentReplacementPendingForCurrentPresent()) &&
 				mOrigDrawInstanced) {
@@ -672,8 +669,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::DrawIndexed,
 				IndexCountPerInstance, StartIndexLocation, CanReadback());
 		const UINT64 drawFlags = DX12HotPathState::HookWorkFlags;
-		if (!(drawFlags & (DX12HotPathState::MASK_DRAW_WORK |
-				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)) &&
+		if (!(drawFlags & DX12HotPathState::MASK_DRAW_WORK) &&
 			!((drawFlags & DX12HotPathState::FLAG_PRESENT_REPLACEMENT) &&
 				DX12ModPresentReplacementPendingForCurrentPresent()) &&
 			mOrigDrawIndexedInstanced) {
@@ -718,8 +714,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			capture.emplace(mCommandList, mRuntimeState, mMcpRecording, DX12Mcp::Call::Dispatch,
 				ThreadGroupCountX, 0, CanReadback());
 		const UINT64 dispatchFlags = DX12HotPathState::HookWorkFlags;
-		if ((!(dispatchFlags & (DX12HotPathState::MASK_DISPATCH_WORK |
-				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) && mOrigDispatch) {
+		if (!(dispatchFlags & DX12HotPathState::MASK_DISPATCH_WORK) && mOrigDispatch) {
 			DX12_PROF_API_SCOPE(Dispatch);
 			mOrigDispatch(mCommandList, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 			return;
@@ -1009,17 +1004,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		DX12_PROF_STAGE_BEGIN(ExecuteBundle);
 			ID3D12GraphicsCommandList *bundle =
 				DX12WrapperRuntimeUtils::UnwrapGraphicsCommandList(pCommandList);
-			// The bundle's tables were recorded against the game's heap:
-			// restore it before the bundle observes descriptor-heap state.
-			DX12ModFlushDrawSrvReplacement(mCommandList);
-			// A bundle recorded with a mirror session needs its session heap
-			// bound on this list while it executes (parent replay).
-			DX12ModApplyBundleMirrorForExecuteBundle(mCommandList, bundle);
 			DX12CommandListCommandRecorder::RecordExecuteBundle(bundle, nullptr);
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 				DX12Mcp::Record(DX12Mcp::Operation::ExecuteBundle, mCommandList, bundle);
 			mCommandList->ExecuteBundle(bundle);
-			DX12ModRestoreBundleMirrorAfterExecuteBundle(mCommandList, bundle);
 			DX12CommandListLifecycle::InvalidateAfterExecuteBundle(mCommandList);
 			mRuntimeState.streamOutputMask = UINT_MAX;
 		DX12_PROF_STAGE_END(ExecuteBundle);
@@ -1029,11 +1017,6 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::DescriptorHeaps);
 			DX12_PROF_API_SCOPE(SetDescriptorHeaps);
-			// The game re-establishes heap state itself here: drop any
-			// deferred draw-SRV restore silently (restoring first would be
-			// overwritten by this very call, and the spec invalidates all
-			// root table bindings on a heap change either way).
-			DX12ModDropPendingDrawSrvRestore(mCommandList);
 			// Four heaps fit on the stack; larger calls use heap storage.
 			ID3D12DescriptorHeap *stackUnwrapped[4];
 			ID3D12DescriptorHeap *const *activeHeaps = ppDescriptorHeaps;
@@ -1052,15 +1035,6 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				DX12CommandListComputeBindingFlow::CaptureDescriptorHeaps(
 					mCommandList, &mRuntimeState, NumDescriptorHeaps, activeHeaps);
 			}
-			// Bundles with a mirror session must reference the session heap:
-			// swap it in for the emitted call (the trackers captured the
-			// game's logical heaps above). activeHeaps points to the mutable
-			// unwrapped copy whenever a rewrite is possible.
-			if (activeHeaps && NumDescriptorHeaps)
-				DX12ModRewriteBundleDescriptorHeaps(
-					mCommandList, NumDescriptorHeaps,
-					const_cast<ID3D12DescriptorHeap **>(activeHeaps));
-
 			if (mOrigSetDescriptorHeaps)
 				mOrigSetDescriptorHeaps(
 					mCommandList, NumDescriptorHeaps, activeHeaps);
@@ -1413,9 +1387,6 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::ClearUav, NumRects);
 			DX12_PROF_API_SCOPE(ClearUnorderedAccessView);
-			// The GPU handle resolves against the currently bound heap:
-			// flush a deferred draw-SRV restore first.
-			DX12ModFlushDrawSrvReplacement(mCommandList);
 			if (DX12HotPathState::NeedsPreSkinProbe(
 					DX12HotPathState::HookWorkFlags))
 				DX12CommandListRuntime::BumpIaContentEpoch(&mRuntimeState);
@@ -1433,9 +1404,6 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::ClearUav, NumRects);
 			DX12_PROF_API_SCOPE(ClearUnorderedAccessView);
-			// The GPU handle resolves against the currently bound heap:
-			// flush a deferred draw-SRV restore first.
-			DX12ModFlushDrawSrvReplacement(mCommandList);
 			if (DX12HotPathState::NeedsPreSkinProbe(
 					DX12HotPathState::HookWorkFlags))
 				DX12CommandListRuntime::BumpIaContentEpoch(&mRuntimeState);

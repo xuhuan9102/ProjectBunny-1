@@ -3,8 +3,8 @@
 #include "DX12CustomCompute.h"
 #include "DX12CapturedTexture.h"
 #include "DX12InheritedComputeViews.h"
+#include "DX12PreSkinDescriptorRing.h"
 #include "DX12Runtime.h"
-#include "Core/ModState/DX12DrawSrvMirrorState.h"
 
 // A game Dispatch can use more tables than the one being patched. Keep each
 // live resource table at its original offsets and retain the game sampler heap.
@@ -139,7 +139,7 @@ public:
 			UINT count = 0;
 			for (const auto &range : parameter.ranges) {
 				const UINT64 end = UINT64(range.effectiveOffset) + range.numDescriptors;
-				if (end > capacity - index || end > PreSkinDescriptorRingMaximumCapacity - total)
+				if (end > capacity - index || end > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1 - total)
 					return false;
 				count = (std::max)(count, static_cast<UINT>(end));
 				if (range.rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV && !writableTexturesRead.empty() &&

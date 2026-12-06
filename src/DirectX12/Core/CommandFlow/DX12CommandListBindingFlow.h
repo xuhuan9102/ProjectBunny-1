@@ -6,34 +6,16 @@
 
 void DX12ModRestorePreSkinningUavReplacement(
 	ID3D12GraphicsCommandList *commandList);
-void DX12ModFlushDrawSrvReplacement(
-	ID3D12GraphicsCommandList *commandList);
 
 class DX12CommandListComputeBindingFlow
 {
 public:
-	// Every game binding mutation funnels here before the capture updates any
-	// shadow state. Deferred descriptor replacements must restore first: the
-	// game's handles target its own heaps, which a deferred patched mirror
-	// has currently unbound on this list.
-	//
-	// The restore is real work on every call: a global pending counter test, a
-	// shard TLS negative-cache compare against the shard's mutation generation,
-	// and on a miss the exclusive shard lock plus a map lookup. Each public
-	// Capture* entry point runs it and then delegates to its runtimeState
-	// overload below, and no binding is mutated in between, so those overloads
-	// take `deferredRestoreDone` and skip the duplicate probe: the restore still
-	// runs exactly once per API call, the entry-point early-return paths that
-	// never reach the overload already ran it, and direct callers (the
-	// command-list wrapper, the WrapperRuntimeUtils fast paths) leave the flag
-	// false and keep the restore exactly where it was.
 	static void RestoreDeferredReplacementsBeforeBindingMutation(
 		ID3D12GraphicsCommandList *commandList)
 	{
 		if (DX12InternalReplayState::IsActive())
 			return;
 		DX12ModRestorePreSkinningUavReplacement(commandList);
-		DX12ModFlushDrawSrvReplacement(commandList);
 	}
 
 	static void ResolveDescriptorHeaps(

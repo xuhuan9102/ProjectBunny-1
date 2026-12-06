@@ -27,8 +27,7 @@ run = CommandListApply
 | `local $变量 = 表达式` | 局部值 |
 | `if/else if/elif/else/endif` | 分支 |
 | `run = CommandList名称` | 调用 |
-| `run_draw_batch = CommandList名称` | 调用并成对准备连续两个显式索引绘制的 SRV 表 |
-| `run_direct_draw_batch = CommandList名称` | 优先用原堆的预留槽完成连续两个显式索引绘制的换绑 |
+| `run_direct_draw_batch = CommandList名称` | 用原堆的预留槽为一组显式索引绘制准备贴图 |
 | `run = CustomShader名称` | 调用自定义着色器。普通计算覆盖可运行带独立 CS 的段，调用后通过 `compute_dispatch_succeeded` 读取结果。[计算示例](./shaders.md#计算派发的前后命令) |
 | `reset_per_frame_limits = CustomShader名称` 或 `reset_per_frame_limits = Resource名称` | 清零该着色器的本帧调用次数或该资源的本帧赋值次数。包含文件优先匹配同一命名空间的目标，其次匹配全局目标。 |
 | `CheckTextureOverride = ps-t0` | 检查固定槽的覆盖规则 |
@@ -83,11 +82,11 @@ vb1->elementoffset(texcoord, 1) = 40
 
 没有写 `draw` 时，覆盖作用于这次游戏绘制。命令列表显式绘制时，前面的布局指令在该条绘制前生效，后续指令可以继续修改。语义或槽号不匹配时保留当前布局，设备不支持所选顶点格式时沿用最近一次有效布局。游戏已绑定二进制替换着色器时，布局覆盖保留这些着色器。退出绘制后恢复游戏当时实际使用的管线。这也适用于通过管线流创建或从管线库加载、且运行时能完整识别的顶点输入布局。[二进制替换](./shaders#二进制替换)
 
-## 两个绘制批量换绑
+## 绘制时直接绑定贴图
 
-`run_draw_batch` 用在匹配后的绘制命令列表里。先完成蒙皮并绑定输出 VB，再调用包含两个 `drawindexed` 的列表。每个子绘制前可以设置自己的贴图。加载器在录制第一个子绘制前准备好两个表，在同一个堆里共享相同的表。原生表版本和修改的槽位保持一致时可以复用已准备的表。
+`run_direct_draw_batch` 用在匹配后的绘制命令列表里。可先完成蒙皮并绑定输出 VB，再调用包含多个 `drawindexed` 的列表。子绘制共用当前 IB 和 VB，每条 Draw 前可以设置自己的固定贴图槽。
 
-    run_draw_batch = CommandListBodyPair
+    run_direct_draw_batch = CommandListBodyPair
 
     [CommandListBodyPair]
     ps-t0 = ResourceBodyDiffuse
@@ -95,15 +94,13 @@ vb1->elementoffset(texcoord, 1) = 40
     ps-t0 = ResourceTrimDiffuse
     drawindexed = 576, 41178, 0
 
-当前批量路径覆盖同一个原生 Draw 下的两个显式索引绘制，沿用同一个原生图形根签名。无法批量准备时，继续按命令列表的原顺序执行。
-
-`run_direct_draw_batch` 使用相同的子列表格式。启动前在主 `d3dx.ini` 的 `[System]` 中设 `reserve_direct_draw_slots = 1`。兼容的固定 SRV 在原描述符堆的预留槽里写入一次，绘制时用同一份着色器和拆分后的根签名绑定。预留预算从 64 槽起步，使用量超过一半时为后续新堆翻倍，上限 4096 槽。动态索引数组、原生签名不兼容或当前堆的预留槽耗尽时回退到批量表路径。已有预留堆上的批量指令可通过 F10 切换。
-
-三个及以上的显式索引子绘制也可用 `run_direct_draw_batch` 一起录制，批次按实际子绘制数量分配。子绘制共享当前 IB 和 VB，每条 Draw 前可以指定自己的固定贴图槽。可先用 `dx12_draw_plan` 从 F8 生成渲染阶段的着色器条件，再把这一组 Draw 写进配置。
+兼容的固定 SRV 写进原描述符堆的预留槽，绘制时用同一份着色器和拆分后的根签名绑定。已加载主配置的模组运行时默认在建堆时预留槽位。`[System]` 的 `reserve_direct_draw_slots = 0` 可在启动时关闭预留。预算从 64 槽起步，使用量超过一半时为后续新堆翻倍，上限 4096 槽。可用 `dx12_draw_plan` 从 F8 结果确定绘制的着色器条件。
 
 预留贴图槽可跨 F10 复用。同一视图共享已写好的槽位。更换视图时，运行时使用空闲槽位，并在持有旧槽位的命令分配器重置后回收其槽位。分配器未被跟踪的录制会保守地保留旧槽位。
 
-子列表也可以包含一次 `drawindexed = from_caller` 和固定的 VS／PS Texture2D 槽赋值。该形式可用于关闭逻辑记录和物理镜像后的直接绑定测试。它沿用调用方的几何和实例参数，准备成功就以新贴图录制一次。`[DX12Gates]` 的 `mod_draw_srv_direct` 和 `mod_draw_srv_legacy` 分别控制两条路线。开启 `mod_draw_srv_direct_strict` 时，直接绑定准备失败会拒绝该 Draw，并记录 `DirectDrawCallerRejected` 或 `DirectDrawPairRejected`。这三个开关支持 F10 热重载。依赖原描述符内容的查找和原生骨骼采集需要各自的记录路径。
+直绑准备会检查原生根签名、着色器槽布局和预留槽容量。动态索引数组、已绑定的游戏着色器替换、F8 绘制捕获和 MCP 录制追踪可导致本次直绑准备失败。
+
+子列表也可以包含一次 `drawindexed = from_caller` 和固定的 VS／PS Texture2D 槽赋值。它沿用调用方的几何和实例参数，固定槽直绑可在关闭逻辑记录与物理镜像时运行。开启 `mod_draw_srv_direct_strict` 后，单次调用者绘制或成对批次准备失败会拒绝对应绘制，分别记录 `DirectDrawCallerRejected` 或 `DirectDrawPairRejected`。普通模式下，单次调用者绘制沿用原绑定，成对批次可分别准备。三个及以上的批次准备失败会跳过该批。`mod_draw_srv`、`mod_draw_srv_direct` 和严格模式支持 F10 热重载。
 
 当前绘制的原生 VB 若为 40 字节的 `POSITION(float3) / NORMAL(float3) / TANGENT(float4)`，可用 `ResourcePose = sample vb0` 取得一份 GPU 顶点采样，供同一命令列表内的自定义计算读取。采样走 IA 和无光栅化的流输出，要求当前允许独立 GPU 命令且游戏未绑定流输出。需要继续绘制模型时，等采样与自定义计算成功后再执行 `handling = skip`。
 

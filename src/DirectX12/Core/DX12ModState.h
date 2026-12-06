@@ -112,26 +112,6 @@ bool DX12ModPrepareShaderOverrideReplacement(
 std::shared_ptr<const DX12ModIaReplacement> DX12ModFindStaticReplacementSnapshotForPso(
 	ID3D12PipelineState *pipelineState,
 	UINT64 reloadGeneration);
-bool DX12ModApplyDrawSrvReplacement(
-	ID3D12GraphicsCommandList *commandList,
-	DX12ModIaReplacement *replacement,
-	bool executeOriginalDraw);
-bool DX12ModApplyOrderedDrawSrvReplacement(
-	ID3D12GraphicsCommandList *commandList,
-	const DX12ModIaReplacement &base,
-	const DX12ModIaReplacement::DrawCall &draw,
-	DX12ModIaReplacement *state);
-bool DX12ModPrepareOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
-	const DX12ModIaReplacement &base, const DX12ModIaReplacement::DrawCall &first,
-	const DX12ModIaReplacement::DrawCall &second, DX12OrderedDrawBatch &batch);
-bool DX12ModPrepareDirectCallerDraw(ID3D12GraphicsCommandList *commandList,
-	const DX12ModIaReplacement::DrawCall &draw, DX12OrderedDrawBatch &batch);
-bool DX12ModPrepareDirectDrawGroup(ID3D12GraphicsCommandList *commandList,
-	const DX12ModIaReplacement &base, size_t first, size_t count, DX12OrderedDrawBatch &batch);
-void DX12ModBindOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
-	const DX12OrderedDrawBatch &batch, size_t drawIndex);
-void DX12ModRestoreOrderedDrawBatch(ID3D12GraphicsCommandList *commandList,
-	const DX12OrderedDrawBatch &batch);
 bool DX12ModHasAnyDirectIaTextureOverrideCandidate(
 	const DX12IaHashState &iaState,
 	const DX12IaHashTargetPlan &targetPlan,
@@ -182,31 +162,6 @@ void DX12ModRunPostShaderOverrideReplacement(
 	const DX12IaHashState &iaState,
 	const DrawCallParameters &call,
 	DX12ModIaReplacement *replacement);
-void DX12ModRestoreDrawSrvReplacement(
-	ID3D12GraphicsCommandList *commandList,
-	DX12ModIaReplacement *replacement);
-// Deferred draw-SRV restore (lazy heap switch): Restore performs only the
-// logical shadow restore and leaves the patched mirror heap bound on the
-// list. Flush replays the GPU-side restore before a command that observes
-// descriptor-heap state. Discard the pending restore when a heap rebind or
-// command-list teardown supersedes the mirrored binding state.
-void DX12ModFlushDrawSrvReplacement(ID3D12GraphicsCommandList *commandList);
-void DX12ModDropPendingDrawSrvRestore(ID3D12GraphicsCommandList *commandList);
-bool DX12ModHasPendingDrawSrvRestore();
-// Bundle draw-SRV replacement (DX12BundleSrvMirror.h): record-time rewrite
-// of descriptor-table binds / SetDescriptorHeaps inside bundles, and the
-// ExecuteBundle parent replay that binds the bundle's mirror session heap.
-void DX12ModRewriteBundleRootDescriptorTable(
-	ID3D12GraphicsCommandList *commandList, bool graphics,
-	UINT rootParameterIndex, D3D12_GPU_DESCRIPTOR_HANDLE *baseDescriptor);
-void DX12ModRewriteBundleDescriptorHeaps(
-	ID3D12GraphicsCommandList *commandList, UINT numHeaps,
-	ID3D12DescriptorHeap **heaps);
-bool DX12ModApplyBundleMirrorForExecuteBundle(
-	ID3D12GraphicsCommandList *parent, ID3D12GraphicsCommandList *bundle);
-void DX12ModRestoreBundleMirrorAfterExecuteBundle(
-	ID3D12GraphicsCommandList *parent, ID3D12GraphicsCommandList *bundle);
-void DX12ModForgetBundleMirrorSession(ID3D12GraphicsCommandList *commandList);
 void DX12ModClearIaReplacementRuntimeCaches();
 void DX12ModRecordGraphicsPipelineState(
 	ID3D12Device *device, ID3D12PipelineState *pipelineState,
@@ -370,7 +325,6 @@ void DX12ModClearPreSkinOutputResizeMap();
 #include "ModState/DX12CommandRuntimeSnapshot.h"
 #include "ModState/DX12ModRuntimeState.h"
 #include "ModState/DX12LoadedResourceState.h"
-#include "ModState/DX12DrawSrvMirrorState.h"
 
 
 void DX12RecordPsoRootSignature(

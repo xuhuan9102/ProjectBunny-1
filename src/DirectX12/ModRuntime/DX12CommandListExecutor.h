@@ -19,7 +19,7 @@
 #include "../Runtime/DX12ExecuteIndirectRuntime.h"
 #include "DX12CustomShaderElementState.h"
 #include "DX12CustomShaderRegisters.h"
-#include "DX12DrawSrvReplacementUtils.h"
+#include "DX12DdsTextureLoadUtils.h"
 #include "DX12DrawTextureCaptureUtils.h"
 #include "DX12TextureOverrideMatching.h"
 
@@ -638,7 +638,7 @@ public:
 		const size_t first = mReplacement->draws.size();
 		const size_t dispatchCount = mReplacement->dispatches.size();
 		const bool previousDirectLayout = mUseDirectDrawLayout;
-		if (action.preferDirectDrawBatch && DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) &&
+		if (DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvDirect) &&
 			!DX12StageGates::CompleteLogicalViews())
 			mUseDirectDrawLayout = true;
 		RunCommandList(config, depth, includePost, thisMatch);
@@ -646,22 +646,10 @@ public:
 		if (mComputeSession && std::any_of(mReplacement->draws.begin() + first, mReplacement->draws.end(),
 			[](const auto &draw) { return bool(draw.indirect); }))
 			return;
-		if (action.preferDirectDrawBatch && mReplacement->draws.size() > first + 2 &&
-			mReplacement->dispatches.size() == dispatchCount) {
-			mReplacement->draws[first].directBatchDrawCount = mReplacement->draws.size() - first;
-			return;
-		}
-		if (action.preferDirectDrawBatch && mReplacement->draws.size() == first + 1 &&
-			mReplacement->dispatches.size() == dispatchCount && mReplacement->draws[first].indexed &&
-			mReplacement->draws[first].fromCaller) {
-			mReplacement->draws[first].preferDirectBatch = true;
-			return;
-		}
-		if (mReplacement->draws.size() == first + 2 &&
-			mReplacement->dispatches.size() == dispatchCount) {
-			mReplacement->draws[first].batchWithNext = true;
-			mReplacement->draws[first].preferDirectBatch = action.preferDirectDrawBatch;
-		}
+		const size_t count = mReplacement->draws.size() - first;
+		if ((count >= 2 || (count == 1 && mReplacement->draws[first].indexed &&
+				mReplacement->draws[first].fromCaller)) && mReplacement->dispatches.size() == dispatchCount)
+			mReplacement->draws[first].directBatchDrawCount = count;
 	}
 
 	void FlushInputLayout()
@@ -681,14 +669,7 @@ public:
 			FlushInputLayout();
 			auto &draw = mReplacement->originalDraw;
 			draw.callerPipeline = mActiveLayoutPipeline;
-			if (mOrderedGraphicsSrvPatches && !mOrderedGraphicsSrvPatches->empty()) {
-				// With a single game draw the normal mirror path can consume the
-				// final vector directly. Explicit draws keep their own snapshots.
-				if (mReplacement->draws.empty() && mReplacement->drawSrvPatches.empty() && mOrderedGraphicsSrvPatches.use_count() == 1)
-					mReplacement->drawSrvPatches = std::move(*mOrderedGraphicsSrvPatches);
-				else
-					draw.orderedSrvPatches = mOrderedGraphicsSrvPatches;
-			}
+			draw.orderedSrvPatches = mOrderedGraphicsSrvPatches;
 		}
 	}
 
@@ -842,17 +823,13 @@ public:
 		if (!DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(mCommandList, false,
 			D3D12_DESCRIPTOR_RANGE_TYPE_SRV, target.slot, 0, &native))
 			return;
-		std::vector<DX12DrawSrvPatchRequest> requests;
-		const bool pixel = target.stage == Bunny::CommandListShaderStage::Pixel;
 		for (const auto &binding : native) {
-			if (!DescriptorBindingMatchesTarget(binding, target) || !DX12DrawSrvReplacementUtils::BindingCanBePatched(binding))
+			if (!DescriptorBindingMatchesTarget(binding, target))
 				continue;
 			auto selected = view ? view : DX12DrawTextureCaptureUtils::NullView(mDevice, mCommandList,
 				target, binding.hasDescriptor ? &binding.descriptor : nullptr, mReloadGeneration);
-			DX12DrawSrvReplacementUtils::AddOrReplaceRequest(binding, selected, name, false, pixel ? "ps-t" : "vs-t", &requests);
+			DX12QueueDirectDrawView(binding, selected, name, mOrderedGraphicsSrvPatches);
 		}
-		if (!requests.empty())
-			DX12DrawSrvReplacementUtils::QueueRequests(requests, &WritableOrderedSrvPatches());
 	}
 
 	bool ApplySetDescriptorResourceAction(
@@ -971,7 +948,7 @@ public:
 	{
 		if (!mDevice || !mCommandList || !mReplacement)
 			return false;
-		if (!thisMatch || !thisMatch->hasThisSrvTarget || resourceName.empty()) {
+		if (!thisMatch || !thisMatch->hasThisSrvTarget || thisMatch->compute || resourceName.empty()) {
 			// TIMING-build trace: conditional this= executed without a
 			// descriptor-matched target (e.g. the override fired on an IA
 			// binding, where "this" has no meaning) - the branch intent is
@@ -981,13 +958,12 @@ public:
 				resourceName.c_str(), thisMatch ? (thisMatch->hasThisSrvTarget ? 1 : 0) : -1);
 			return false;
 		}
-		std::vector<DX12DrawSrvPatchRequest> requests;
-		const UINT added = DX12DrawSrvReplacementUtils::AddThisRequestFromMatch(
-			mDevice, mCommandList, thisMatch, resourceName, &requests);
-		if (!added)
+		std::wstring selectedName;
+		const auto view = DX12DdsTextureLoadUtils::LoadDrawTextureView(
+			mDevice, mCommandList, resourceName, &selectedName);
+		if (!DX12QueueDirectDrawView(thisMatch->thisSrvBinding, view, selectedName, mOrderedGraphicsSrvPatches))
 			return false;
-		if (!DX12DrawSrvReplacementUtils::QueueRequests(requests, mReplacement))
-			return false;
+		observedDynamicCommandState = true;
 		DX12_LOG("DX12SetThisResourceDiag",
 			"event=applied resource=%S",
 			resourceName.c_str());
@@ -1958,7 +1934,7 @@ public:
 		const Bunny::CommandListTarget &target)
 	{
 		const auto stage = DX12ShaderStageAccess(target.stage).first;
-		return !patch.compute && (patch.layoutOnlyStage == D3D12_SHADER_VISIBILITY_ALL || patch.layoutOnlyStage == stage) &&
+		return (patch.layoutOnlyStage == D3D12_SHADER_VISIBILITY_ALL || patch.layoutOnlyStage == stage) &&
 			DescriptorBindingMatchesTarget(patch.binding, target);
 	}
 

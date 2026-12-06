@@ -60,17 +60,10 @@ public:
 		  originalDraw(other.originalDraw),
 		  draws(other.draws),
 		  dispatches(other.dispatches),
-		  drawSrvPatches(other.drawSrvPatches),
-		  drawSrvApplyState(other.drawSrvApplyState),
-		  retainedDescriptorHeaps(other.retainedDescriptorHeaps),
 		  customElementRecords(other.customElementRecords)
 	{
 		for (ID3D12Resource *resource : other.retainedResources)
 			RetainResource(resource);
-		for (ID3D12DescriptorHeap *heap : retainedDescriptorHeaps) {
-			if (heap)
-				heap->AddRef();
-		}
 	}
 	DX12ModIaReplacement(DX12ModIaReplacement &&other) noexcept
 		: drawHasOverride(other.drawHasOverride), skip(other.skip), hasBeforeDraws(other.hasBeforeDraws),
@@ -86,10 +79,7 @@ public:
 		  originalDraw(std::move(other.originalDraw)),
 		  draws(std::move(other.draws)),
 		  dispatches(std::move(other.dispatches)),
-		  drawSrvPatches(std::move(other.drawSrvPatches)),
-		  drawSrvApplyState(std::move(other.drawSrvApplyState)),
 		  retainedResources(std::move(other.retainedResources)),
-		  retainedDescriptorHeaps(std::move(other.retainedDescriptorHeaps)),
 		  customElementRecords(std::move(other.customElementRecords))
 	{
 		other.retainedResources.clear();
@@ -120,16 +110,9 @@ public:
 		originalDraw = other.originalDraw;
 		draws = other.draws;
 		dispatches = other.dispatches;
-		drawSrvPatches = other.drawSrvPatches;
-		drawSrvApplyState = other.drawSrvApplyState;
-		retainedDescriptorHeaps = other.retainedDescriptorHeaps;
 		customElementRecords = other.customElementRecords;
 		for (ID3D12Resource *resource : other.retainedResources)
 			RetainResource(resource);
-		for (ID3D12DescriptorHeap *heap : retainedDescriptorHeaps) {
-			if (heap)
-				heap->AddRef();
-		}
 		return *this;
 	}
 	DX12ModIaReplacement &operator=(DX12ModIaReplacement &&other) noexcept
@@ -154,10 +137,7 @@ public:
 		originalDraw = std::move(other.originalDraw);
 		draws = std::move(other.draws);
 		dispatches = std::move(other.dispatches);
-		drawSrvPatches = std::move(other.drawSrvPatches);
-		drawSrvApplyState = std::move(other.drawSrvApplyState);
 		retainedResources = std::move(other.retainedResources);
-		retainedDescriptorHeaps = std::move(other.retainedDescriptorHeaps);
 		customElementRecords = std::move(other.customElementRecords);
 		other.retainedResources.clear();
 		return *this;
@@ -226,24 +206,8 @@ public:
 				resource->Release();
 		}
 		retainedResources.clear();
-		for (ID3D12DescriptorHeap *heap : retainedDescriptorHeaps) {
-			if (heap)
-				heap->Release();
-		}
-		retainedDescriptorHeaps.clear();
 	}
 
-	// Returns the object to its default-constructed state for reuse while
-	// keeping the originalBindings payload untouched. That payload is
-	// only ever read after a fresh assignment or move into it: the readers are
-	// Restore's logical-sync and DeferPendingRestore
-	// (DX12DrawSrvReplacementUtils.h), which both require
-	// applied && patchHeap && !borrowedPendingMirror, and `applied` is only set
-	// right after originalBindings is assigned. This is the same marker-only
-	// invariant the resets in DX12CommandListRuntime/DX12BindingTracker use.
-	// (The payload is a DX12DrawSrvBindingSnapshot, not a full
-	// CommandListBindingState, so skipping it is now a small win rather than a
-	// ~60KB one - the marker-only form is kept because it is still correct.)
 	void ResetForDraw()
 	{
 		ClearRetainedResources();
@@ -264,8 +228,6 @@ public:
 		draws.clear();
 		gameShaders.clear();
 		dispatches.clear();
-		drawSrvPatches.clear();
-		drawSrvApplyState.ResetForDraw();
 		customElementRecords.clear();
 	}
 
@@ -298,8 +260,6 @@ public:
 		// Resolved from the effective buffer view at playback, including on cache hits.
 		bool autoCount = false;
 		std::shared_ptr<const DX12IndirectCommand::Draw> indirect;
-		bool batchWithNext = false;
-		bool preferDirectBatch = false;
 		size_t directBatchDrawCount = 0;
 		std::shared_ptr<const std::vector<DrawSrvTablePatch>> orderedSrvPatches;
 		Microsoft::WRL::ComPtr<ID3D12PipelineState> callerPipeline;
@@ -373,66 +333,9 @@ public:
 		std::shared_ptr<const DX12TextureView> textureView;
 		DXGI_FORMAT replacementViewFormat = DXGI_FORMAT_UNKNOWN;
 		std::wstring resourceName;
-		std::string source;
-		bool compute = false;
 		D3D12_SHADER_VISIBILITY layoutOnlyStage = D3D12_SHADER_VISIBILITY_ALL;
-		UINT rootParameterIndex = 0;
-		D3D12_GPU_DESCRIPTOR_HANDLE originalTable = {};
-		D3D12_CPU_DESCRIPTOR_HANDLE targetCpu = {};
 	};
-	std::vector<DrawSrvTablePatch> drawSrvPatches;
-	class DrawSrvBundleRestore
-	{
-	public:
-		UINT rootParameterIndex = 0;
-		bool compute = false;
-		// Physical handle emitted into the bundle to re-establish the pre-draw
-		// table (the session mirror of the logical game table).
-		D3D12_GPU_DESCRIPTOR_HANDLE emitTable = {};
-		// Logical game table the shadow trackers must keep: bundle bindings
-		// stay in game terms while the recorded stream uses mirror handles.
-		D3D12_GPU_DESCRIPTOR_HANDLE trackTable = {};
-	};
-	class DrawSrvApplyState
-	{
-	public:
-		bool applied = false;
-		// This draw borrowed the still-bound mirror of the pending deferred
-		// restore (see DX12DrawSrvReplacementUtils.h): ApplyPending emitted
-		// nothing and Restore only releases the borrow.
-		bool borrowedPendingMirror = false;
-		// Applied inside a bundle (see DX12BundleSrvMirror.h): patch copies in
-		// the bundle's mirror session are bound for the draw and Restore
-		// rebinds the session mirrors immediately; no deferred restore exists
-		// on bundle lists.
-		bool bundleMode = false;
-		ID3D12DescriptorHeap *patchHeap = nullptr;
-		// Plan identity of the emitted mirror; a pending deferred restore
-		// reuses the still-bound mirror when the next apply's fingerprint
-		// and reload generation match.
-		UINT64 planFingerprint = 0;
-		UINT64 reloadGeneration = 0;
-		// Slim view of the game's bindings: only what the logical/physical
-		// restore halves read. See DX12DrawSrvBindingSnapshot.
-		DX12DrawSrvBindingSnapshot originalBindings;
-		std::vector<DrawSrvBundleRestore> bundleRestores;
-
-		// Clears every field except the originalBindings payload; see
-		// DX12ModIaReplacement::ResetForDraw for why that payload may stay.
-		void ResetForDraw()
-		{
-			applied = false;
-			borrowedPendingMirror = false;
-			bundleMode = false;
-			patchHeap = nullptr;
-			planFingerprint = 0;
-			reloadGeneration = 0;
-			bundleRestores.clear();
-		}
-	};
-	DrawSrvApplyState drawSrvApplyState;
 	std::vector<ID3D12Resource*> retainedResources;
-	std::vector<ID3D12DescriptorHeap*> retainedDescriptorHeaps;
 
 	// One deferred custom shader element invocation recorded by the mod
 	// executor (phase 2.4): a full copy of the element spec, the ini params
@@ -468,13 +371,3 @@ public:
 	}
 };
 class DX12DirectDrawBatch;
-
-class DX12OrderedDrawBatch
-{
-public:
-	DX12DrawSrvBindingSnapshot originalBindings;
-	ID3D12DescriptorHeap *heap = nullptr;
-	std::vector<UINT> roots;
-	std::array<std::vector<D3D12_GPU_DESCRIPTOR_HANDLE>, 2> tables;
-	std::shared_ptr<const DX12DirectDrawBatch> direct;
-};

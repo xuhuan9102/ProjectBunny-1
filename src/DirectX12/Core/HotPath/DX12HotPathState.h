@@ -26,10 +26,6 @@ enum DX12ModHotPathFlagBits : UINT32
 	DX12_MOD_HOT_IA_BUFFER_REGION = 1u << 14
 };
 UINT32 DX12ModGetHotPathFlags();
-// Owned by the draw-SRV deferred restore (DX12DrawSrvReplacementUtils.h):
-// true while any command list has a patched mirror heap still bound. Read by
-// SourceState::Capture so the published HookWorkFlags word keeps the
-// pending-restore bit across Update() republishes.
 
 class DX12HotPathState
 {
@@ -66,12 +62,6 @@ public:
 	static constexpr UINT64 FLAG_IA_RESIDENT_STATE        = 1ull << 8;
 	static constexpr UINT64 FLAG_SHADER_DESCRIPTOR_TRACK  = 1ull << 9;
 	static constexpr UINT64 FLAG_DRAW_SRV_SLOT_REPLACEMENT = 1ull << 10;
-	// A draw-SRV deferred restore is pending on some command list (patched
-	// mirror heap still bound). Not mod work by itself; it only forces the
-	// draw/dispatch fast paths into the hook so the deferred restore flushes
-	// before the next heap-observing command. The pending table owns this bit;
-	// Update() preserves it while publishing the other work flags.
-	static constexpr UINT64 FLAG_DRAWSRV_PENDING_RESTORE = 1ull << 11;
 	static constexpr UINT64 FLAG_LIVE_READBACK = 1ull << 12;
 	static constexpr UINT64 FLAG_CUSTOM_COMPUTE = 1ull << 13;
 	static constexpr UINT64 FLAG_DISPATCH_BINDINGS = 1ull << 14;
@@ -374,7 +364,7 @@ public:
 		if (DX12HotPathState::skipAll.load(std::memory_order_relaxed) == skipAll &&
 			DX12HotPathState::skipBindings.load(std::memory_order_relaxed) == skipBindings &&
 			DX12HotPathState::skipGraphicsBindings.load(std::memory_order_relaxed) == skipGraphicsBindings &&
-			(previousWord & ~FLAG_DRAWSRV_PENDING_RESTORE) == sourceFlags) {
+			previousWord == sourceFlags) {
 			ReleaseSRWLockExclusive(&updateLock);
 			return;
 		}
@@ -385,17 +375,15 @@ public:
 		DX12HotPathState::skipAll.store(skipAll, std::memory_order_relaxed);
 		DX12HotPathState::skipBindings.store(skipBindings, std::memory_order_relaxed);
 		DX12HotPathState::skipGraphicsBindings.store(skipGraphicsBindings, std::memory_order_relaxed);
-		const UINT64 changedFlags = sourceFlags ^ (previousWord & ~FLAG_DRAWSRV_PENDING_RESTORE);
+		const UINT64 changedFlags = sourceFlags ^ previousWord;
 		if (changedFlags & FLAG_IA_PROPERTY)
 			iaPropertyEpoch.fetch_add(1, std::memory_order_relaxed);
 		if (changedFlags & FLAG_GRAPHICS_SRV_PROPERTY)
 			srvPropertyEpoch[0].fetch_add(1, std::memory_order_relaxed);
 		if (changedFlags & FLAG_COMPUTE_SRV_PROPERTY)
 			srvPropertyEpoch[1].fetch_add(1, std::memory_order_relaxed);
-		UINT64 flags;
-		do {
-			flags = sourceFlags | (previousWord & FLAG_DRAWSRV_PENDING_RESTORE);
-		} while (!HookWorkFlags.compare_exchange_weak(previousWord, flags, std::memory_order_relaxed));
+		const UINT64 flags = sourceFlags;
+		HookWorkFlags.store(flags, std::memory_order_relaxed);
 		// Display mirror for the profiling HUD's header line, which cannot
 		// include this header (this file reaches DX12Diag through
 		// DX12CommandState, so DX12Diag cannot reach back). It is written only

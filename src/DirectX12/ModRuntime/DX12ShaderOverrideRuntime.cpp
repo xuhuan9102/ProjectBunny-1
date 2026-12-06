@@ -849,10 +849,10 @@ void ClearCompiledPsoPlans()
 
 bool ReplacementHasAnyEffect(const DX12ModIaReplacement &replacement)
 {
-	return replacement.skip || !replacement.gameShaders.empty() || replacement.originalDraw.callerPipeline || replacement.originalDraw.orderedSrvPatches ||
+	return replacement.skip || !replacement.gameShaders.empty() || replacement.originalDraw.callerPipeline ||
 		!replacement.draws.empty() ||
 		!replacement.dispatches.empty() ||
-		!replacement.drawSrvPatches.empty() ||
+		(replacement.originalDraw.orderedSrvPatches && !replacement.originalDraw.orderedSrvPatches->empty()) ||
 		replacement.HasPostDrawCommands() ||
 		!replacement.queuedPostTextureOverrides.empty();
 }
@@ -866,7 +866,7 @@ bool ReplacementIsStaticTemplateCandidate(
 	if (executor.observedDescriptorTarget ||
 	    executor.observedDynamicCommandState ||
 	    !pendingResourceViews.empty() ||
-	    !replacement.drawSrvPatches.empty() ||
+	    (replacement.originalDraw.orderedSrvPatches && !replacement.originalDraw.orderedSrvPatches->empty()) ||
 	    replacement.HasPostDrawCommands() ||
 	    !replacement.queuedPostTextureOverrides.empty()) {
 		return false;

@@ -4,7 +4,6 @@
 #include <span>
 #include <vector>
 
-using DX12DirectDrawPatches = std::span<const DX12ModIaReplacement::DrawSrvTablePatch>;
 using DX12DirectDrawPatchList = std::vector<DX12ModIaReplacement::DrawSrvTablePatch>;
 
 inline DX12DirectDrawPatchList &DX12WriteDirectDrawPatches(std::shared_ptr<DX12DirectDrawPatchList> &patches)
@@ -37,9 +36,13 @@ Microsoft::WRL::ComPtr<ID3D12Resource> DX12AcquireRecordedDrawArgumentPage(ID3D1
 bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const Bunny::CommandListTarget &target, const std::wstring &resourceName, UINT64 generation,
 	std::shared_ptr<DX12DirectDrawPatchList> &patches);
-bool DX12PrepareDirectDrawBatch(ID3D12Device *device, ID3D12GraphicsCommandList *list,
-	std::span<const DX12DirectDrawPatches> patches,
-	DX12OrderedDrawBatch &batch);
+bool DX12QueueDirectDrawView(const DX12CurrentShaderResourceBinding &binding,
+	const std::shared_ptr<const DX12TextureView> &view, const std::wstring &name,
+	std::shared_ptr<DX12DirectDrawPatchList> &patches);
+std::shared_ptr<const DX12DirectDrawBatch> DX12PrepareDirectDraw(
+	ID3D12GraphicsCommandList *list, const DX12ModIaReplacement::DrawCall &draw);
+std::shared_ptr<const DX12DirectDrawBatch> DX12PrepareDirectDrawGroup(
+	ID3D12GraphicsCommandList *list, std::span<const DX12ModIaReplacement::DrawCall> draws);
 void DX12BindDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDrawBatch &batch, size_t draw);
 void DX12RestoreDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDrawBatch &batch);
 #ifdef PROJECTBUNNY_DX12_AUDIT

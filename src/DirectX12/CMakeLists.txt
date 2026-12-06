@@ -99,7 +99,6 @@ add_library(DirectX12 SHARED
     Core/ModState/DX12PreSkinPlanUtils.h
     Core/ModState/DX12CommandRuntimeSnapshot.h
     Core/ModState/DX12CompiledPlans.h
-    Core/ModState/DX12DrawSrvMirrorState.h
     Core/ModState/DX12LoadedResourceState.h
     Core/ModState/DX12ModRuntimeState.h
     Config/DX12Config.h
@@ -125,8 +124,6 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12ModRuntimeInternal.h
     ModRuntime/DX12DrawTextureSrvViewUtils.h
     ModRuntime/DX12DdsTextureLoadUtils.h
-    ModRuntime/DX12DrawSrvReplacementUtils.h
-    ModRuntime/DX12BundleSrvMirror.h
     ModRuntime/DX12CommandListExecutor.h
     ModRuntime/DX12CustomShaderElementState.h
     ModRuntime/DX12TextureOverrideMatching.h
@@ -168,9 +165,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12ModRuntimeLoad.cpp
     ModRuntime/DX12PreSkinRuntime.cpp
     ModRuntime/DX12LoadedResources.cpp
-    ModRuntime/DX12DrawSrvReplacement.cpp
     ModRuntime/DX12DirectDrawSrv.cpp
-    ModRuntime/DX12BundleSrvMirror.cpp
     ModRuntime/DX12TextureOverrideMatching.cpp
     ModRuntime/DX12CommandListExecutor.cpp
     ModRuntime/DX12DispatchConstantBuffer.cpp
@@ -179,6 +174,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12DdsLayout.cpp
     ModRuntime/DX12DispatchConstantBuffer.h
     ModRuntime/DX12ComputeDescriptorTables.h
+    ModRuntime/DX12PreSkinDescriptorRing.h
     ModRuntime/DX12NullGraphicsSrv.cpp
     ModRuntime/DX12CapturedTexture.cpp
     ModRuntime/DX12GraphicsTextureCopy.cpp

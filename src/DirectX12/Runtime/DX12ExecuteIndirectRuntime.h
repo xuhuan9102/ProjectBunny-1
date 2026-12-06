@@ -150,9 +150,6 @@ public:
 		UINT64 countBufferOffset,
 		Fn originalExecuteIndirect)
 	{
-		// Indirect draws/dispatches read descriptor tables: flush any
-		// deferred draw-SRV restore before either forward below.
-		DX12ModFlushDrawSrvReplacement(commandList);
 		if (!DX12ModNeedsPreSkinningUavProbe()) {
 			if (originalExecuteIndirect) {
 				originalExecuteIndirect(commandList, commandSignature, maxCommandCount,

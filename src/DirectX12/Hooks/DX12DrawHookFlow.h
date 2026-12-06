@@ -30,8 +30,7 @@ public:
 			return false;
 		constexpr UINT64 blocked = DX12HotPathState::FLAG_HUNT_ENABLED |
 			DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
-			DX12HotPathState::FLAG_LIVE_READBACK | DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
-			DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE;
+			DX12HotPathState::FLAG_LIVE_READBACK | DX12HotPathState::FLAG_PRESENT_REPLACEMENT;
 		if ((flags & blocked) || !(flags & DX12HotPathState::FLAG_SHADER_OVERRIDES) ||
 			DX12FrameAnalysisState::IsCaptureRequested() || DX12IaReplacementDrawScope::IsExecuting())
 			return false;
@@ -78,10 +77,6 @@ public:
 	{
 		if (!runtimeState)
 			return false;
-		// A pending deferred draw-SRV restore must flush before any draw; the
-		// generic path routes through the draw executor, which flushes.
-		if (drawFlags & DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE)
-			return false;
 		if (drawFlags & (DX12HotPathState::FLAG_HUNT_ENABLED |
 				DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE |
 				DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
@@ -125,7 +120,7 @@ public:
 		UINT64 flagsWord = DX12HotPathState::HookWorkFlags)
 	{
 		if (!(flagsWord & (DX12HotPathState::MASK_DRAW_WORK |
-			DX12HotPathState::FLAG_PRESENT_REPLACEMENT | DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
+			DX12HotPathState::FLAG_PRESENT_REPLACEMENT))) {
 			DX12_PROF_COUNT("FastForward");
 			DX12IaReplacementDrawExecutor(commandList, callbacks).ExecuteOriginalDraw(draw);
 			return;

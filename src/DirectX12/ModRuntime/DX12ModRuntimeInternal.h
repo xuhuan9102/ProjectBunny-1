@@ -45,12 +45,11 @@
 // each one placed after the declarations it happened to need. Every one of them
 // is self-contained now (see dev_tests/check_header_selfcontained.ps1), so the
 // include order no longer carries meaning: they are collected here instead.
-#include "DX12BundleSrvMirror.h"
 #include "DX12CommandListExecutor.h"
 #include "DX12DdsTextureLoadUtils.h"
-#include "DX12DrawSrvReplacementUtils.h"
 #include "DX12DrawTextureCaptureUtils.h"
 #include "DX12DrawTextureSrvViewUtils.h"
+#include "DX12PreSkinDescriptorRing.h"
 #include "DX12ShaderOverrideIaTargetPlanUtils.h"
 #include "DX12TextureOverrideMatching.h"
 #include "DX12WicTextureDecodeUtils.h"
@@ -1110,9 +1109,7 @@ inline DX12PreSkinDescriptorRing gPreSkinDescriptorRing;
 
 inline std::deque<DX12RetiredPreSkinDescriptorHeap> gRetiredPreSkinDescriptorHeaps;
 
-// PreSkinDescriptorRingInitialCapacity / PreSkinDescriptorRingMaximumCapacity
-// are declared in Core/ModState/DX12DrawSrvMirrorState.h with the draw-SRV
-// mirror state that shares the ring limits.
+
 
 
 class DX12PreSkinPendingSubmission
@@ -1138,11 +1135,6 @@ public:
 
 
 inline SRWLOCK gPreSkinRetireLock = SRWLOCK_INIT;
-
-// RetirePreSkinDescriptorHeap is declared in
-// Core/ModState/DX12DrawSrvMirrorState.h, whose session state releases its heap
-// through it; that header must be includable on its own, so the declaration
-// lives there rather than here.
 
 inline std::unordered_map<IUnknown*, DX12PreSkinPendingSubmission> gPendingPreSkinSubmissions;
 
@@ -1249,17 +1241,11 @@ void RetirePreSkinResource(ID3D12Resource *resource);
 
 
 
-// Ring-heap recycling helpers (defined in DX12PreSkinRuntime.cpp); the
-// bundle mirror sessions adopt retired heaps through the same drain checks.
+// Ring-heap recycling helpers.
 bool IsPreSkinRingHeapReusableLocked(
 	ID3D12DescriptorHeap *heap, UINT minCapacity);
 void ClearPreSkinHeapCompletionPointsLocked(
 	ID3D12DescriptorHeap *heap, std::vector<ID3D12Fence*> *fencesOut);
-
-
-// RetainPreSkinDescriptorHeapForCommandList is declared in
-// Core/ModState/DX12DrawSrvMirrorState.h, whose mirror state retains session
-// heaps through it.
 
 
 void DX12ModNotifyCommandListsSubmitted(
@@ -2367,9 +2353,7 @@ bool DX12ResolveStaticIaReplacement(
 	const D3D12_VERTEX_BUFFER_VIEW *originalVertexView,
 	D3D12_VERTEX_BUFFER_VIEW *outVertexView);
 
-// Bundle draw-SRV replacement (DX12BundleSrvMirror.h, included below):
-// ApplyPending/Restore branch to these on bundle lists. Both are declared in
-// DX12DrawSrvReplacementUtils.h, which is what calls them.
+
 
 
 
@@ -3861,16 +3845,9 @@ void DX12ModRecordComputePipelineState(
 
 
 
-bool DX12ModApplyDrawSrvReplacement(
-	ID3D12GraphicsCommandList *commandList,
-	DX12ModIaReplacement *replacement,
-	bool executeOriginalDraw);
 
 
 
-void DX12ModRestoreDrawSrvReplacement(
-	ID3D12GraphicsCommandList *commandList,
-	DX12ModIaReplacement *replacement);
 
 
 void DX12ModClearIaReplacementRuntimeCaches();

@@ -852,8 +852,7 @@ public:
 	{
 		DX12_PROF_API_SCOPE(DrawInstanced);
 		if (!(drawFlags & (DX12HotPathState::MASK_DRAW_WORK |
-				DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
-				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
+				DX12HotPathState::FLAG_PRESENT_REPLACEMENT))) {
 			DX12_PROF_COUNT("FastForward");
 			if (original)
 				original(commandList, vertexCountPerInstance, instanceCount,
@@ -925,8 +924,7 @@ public:
 			return;
 		}
 		if (!(drawFlags & (DX12HotPathState::MASK_DRAW_WORK |
-				DX12HotPathState::FLAG_PRESENT_REPLACEMENT |
-				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
+				DX12HotPathState::FLAG_PRESENT_REPLACEMENT))) {
 			DX12_PROF_COUNT("FastForward");
 			if (original)
 				original(commandList, indexCountPerInstance, instanceCount,
@@ -984,8 +982,7 @@ public:
 		// a null original (forward through DirectDispatch) can still take the
 		// no-work branch here, so re-check with the flags it passed down
 		// instead of loading the shared word a second time.
-		if (!(dispatchFlags & (DX12HotPathState::MASK_DISPATCH_WORK |
-				DX12HotPathState::FLAG_DRAWSRV_PENDING_RESTORE))) {
+		if (!(dispatchFlags & DX12HotPathState::MASK_DISPATCH_WORK)) {
 			DX12_PROF_COUNT("FastForward");
 			if (original)
 				original(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
@@ -1699,10 +1696,6 @@ public:
 				if (!changed)
 					return;
 			}
-		} else {
-			// Binding capture is skipped, so the deferred-restore guard in the
-			// capture flow does not run (reload race safety net).
-			DX12ModFlushDrawSrvReplacement(commandList);
 		}
 		if (original) original(commandList, unwrapped);
 		else commandList->SetComputeRootSignature(unwrapped);
@@ -1727,9 +1720,6 @@ public:
 		DX12_PROF_API_SCOPE(SetGraphicsRootSignature);
 		ID3D12RootSignature *unwrapped = UnwrapRootSignature(rootSignature);
 		if (ShouldSkipGraphicsBinding()) {
-			// Binding capture is skipped, so the deferred-restore guard in the
-			// capture flow does not run (reload race safety net).
-			DX12ModFlushDrawSrvReplacement(commandList);
 			if (original) original(commandList, unwrapped); else commandList->SetGraphicsRootSignature(unwrapped);
 		}
 		else {
@@ -1783,13 +1773,7 @@ public:
 				commandList, runtimeState, rootParameterIndex, baseDescriptor, false);
 			if (!changed)
 				return;
-		} else {
-			// Same deferred-restore safety net as the graphics path: the
-			// game's handle targets its own heap.
-			DX12ModFlushDrawSrvReplacement(commandList);
 		}
-		DX12ModRewriteBundleRootDescriptorTable(
-			commandList, false, rootParameterIndex, &baseDescriptor);
 		if (original) original(commandList, rootParameterIndex, baseDescriptor);
 		else commandList->SetComputeRootDescriptorTable(rootParameterIndex, baseDescriptor);
 	}
@@ -1814,14 +1798,6 @@ public:
 	{
 		DX12_PROF_API_SCOPE(SetGraphicsRootDescriptorTable);
 		if (ShouldSkipGraphicsBinding()) {
-			// Binding capture is skipped, so the deferred-restore guard in the
-			// capture flow does not run. The game's handle targets its own
-			// heap; restore it before forwarding if a patched mirror is still
-			// bound (reload race safety net - the DrawSrv feature normally
-			// keeps graphics binding capture enabled).
-			DX12ModFlushDrawSrvReplacement(commandList);
-			DX12ModRewriteBundleRootDescriptorTable(
-				commandList, true, rootParameterIndex, &baseDescriptor);
 			if (original) original(commandList, rootParameterIndex, baseDescriptor);
 			else commandList->SetGraphicsRootDescriptorTable(rootParameterIndex, baseDescriptor);
 		}
@@ -1830,8 +1806,6 @@ public:
 				commandList, runtimeState, rootParameterIndex, baseDescriptor, true);
 			if (!changed)
 				return;
-			DX12ModRewriteBundleRootDescriptorTable(
-				commandList, true, rootParameterIndex, &baseDescriptor);
 			if (original) original(commandList, rootParameterIndex, baseDescriptor);
 			else commandList->SetGraphicsRootDescriptorTable(rootParameterIndex, baseDescriptor);
 		}

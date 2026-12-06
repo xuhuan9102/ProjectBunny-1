@@ -298,7 +298,6 @@ public:
 		// capture, stay on the straight-through path and skip PSO policy rebuilds.
 		if (!needsDispatchDecision) {
 			DX12ModRestorePreSkinningUavReplacement(commandList);
-			DX12ModFlushDrawSrvReplacement(commandList);
 			if (DX12HotPathState::skipBindings && huntEnabled) {
 				DX12_PROF_COUNT("FastForward");
 				DX12HuntRecordDispatch(commandList);
@@ -348,7 +347,6 @@ public:
 		if (DX12HotPathState::skipBindings && huntEnabled && !needsDispatchWork) {
 			DX12_PROF_COUNT("FastForward");
 			DX12ModRestorePreSkinningUavReplacement(commandList);
-			DX12ModFlushDrawSrvReplacement(commandList);
 			DX12HuntRecordDispatch(commandList);
 			if (DX12HuntShouldSkipDispatch(commandList)) {
 				return;
@@ -375,7 +373,6 @@ public:
 				DX12_PROF_COUNT("Rm.DispatchDecisionFastRejects");
 			DX12_PROF_COUNT("FastForward");
 			DX12ModRestorePreSkinningUavReplacement(commandList);
-			DX12ModFlushDrawSrvReplacement(commandList);
 			originalDispatch(commandList, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
@@ -443,14 +440,12 @@ public:
 			if (needsPreSkinProbe && dispatchDecision->IsPreSkinRejected())
 				DX12_PROF_COUNT("Rm.DispatchDecisionFastRejects");
 			DX12ModRestorePreSkinningUavReplacement(commandList);
-			DX12ModFlushDrawSrvReplacement(commandList);
 			issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			return;
 		}
 		DX12_PROF_COUNT("Rm.DispatchDecisionPreSkinCandidateDispatches");
 
 		DX12DispatchHookFlowGuard guard(InDispatchHookFlow);
-		DX12ModFlushDrawSrvReplacement(commandList);
 		if (DX12ModTryCapturePaletteOnly(commandList, dispatchDecision->computeShaderHash) ||
 			DX12StageGates::Enabled(DX12StageGates::Gate::NativePaletteViews)) {
 			issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
@@ -480,12 +475,6 @@ public:
 		}
 
 		DX12DispatchPreSkinProbe &probe = ScratchProbe();
-		// A deferred draw-SRV restore must flush before any dispatch is
-		// recorded: the PreSkin probe below re-reads the (logically restored)
-		// shadow bindings and its apply switches heaps again, while every
-		// originalDispatch path in this function observes descriptor-heap
-		// state. One flush here covers the negative-cache, override and
-		// fail-safe forwards below.
 		const UINT64 outerReloadGeneration = DX12ModGetReloadGenerationFast();
 		// A proven negative verdict is reusable without re-collecting bindings
 		// only while nothing the match can observe has changed since it was
@@ -595,7 +584,6 @@ public:
 				// un-modded result instead of a never-written / partially
 				// written skinning buffer (spherical geometry + broken UVs).
 				DX12ModRestorePreSkinningUavReplacement(commandList);
-				DX12ModFlushDrawSrvReplacement(commandList);
 				issue(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 			}
 			DX12_DIAG_QPC(finishBegin);

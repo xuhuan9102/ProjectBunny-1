@@ -49,7 +49,7 @@ hunting = 2
 | Draw 匹配、命令准备、替换提交、后置命令 | `mod_draw_match`、`mod_draw_commands`、`mod_draw_apply`、`mod_draw_post` |
 | Dispatch 规则、PreSkin 绑定探测、PreSkin 匹配和应用、PreSkin 预热、自定义计算 | `mod_dispatch`、`mod_preskin_probe`、`mod_preskin_apply`、`mod_preskin_preload`、`mod_custom_compute` |
 | 资源视图准备、绑定时静态模型替换、写入时静态贴图替换、Draw 的 SRV 应用 | `mod_resource_views`、`mod_static_ia`、`mod_static_srv`、`mod_draw_srv` |
-| Draw 的直接绑定、旧批量镜像、直接绑定失败时拒绝绘制 | `mod_draw_srv_direct`、`mod_draw_srv_legacy`、`mod_draw_srv_direct_strict` |
+| Draw 的直接绑定及严格模式 | `mod_draw_srv_direct`、`mod_draw_srv_direct_strict` |
 | 描述符堆注册和逻辑记录总开关 | `descriptor_heap`、`descriptor_logical` |
 | 各类型逻辑写入 | `descriptor_cbv`、`descriptor_srv`、`descriptor_uav`、`descriptor_rtv`、`descriptor_dsv`、`descriptor_sampler`、`descriptor_feedback` |
 | 逻辑拷贝和版本快速比较 | `descriptor_copy_ranges`、`descriptor_copy_simple`、`descriptor_version_probe` |
@@ -59,7 +59,7 @@ hunting = 2
 | CPU 镜像分配和写入 | `descriptor_mirror`、`mirror_writes`、`mirror_cbv`、`mirror_srv`、`mirror_uav`、`mirror_feedback` |
 | 两种物理镜像拷贝、CBV 延后重建 | `mirror_copy_ranges`、`mirror_copy_simple`、`mirror_defer_cbv` |
 
-测「只加载、不执行」时，可以设 `mod_load = 1`、`mod_execute = 0`。单测逻辑记录和物理镜像时，先打开 `descriptor_heap`，再分别开 `descriptor_logical` 或 `descriptor_mirror`。关闭版本快速比较时，底层仍会避免发布没有变化的值。关闭任何一段逻辑记录后，依赖完整记录的抓帧和描述符读取会停用。关闭镜像子阶段后，需要完整镜像的 SRV 替换和 PreSkin 应用会停用。游戏原生 D3D12 调用仍照常提交。
+测「只加载、不执行」时，可以设 `mod_load = 1`、`mod_execute = 0`。单测逻辑记录和物理镜像时，先打开 `descriptor_heap`，再分别开 `descriptor_logical` 或 `descriptor_mirror`。关闭版本快速比较时，底层仍会避免发布没有变化的值。关闭任何一段逻辑记录后，依赖完整记录的抓帧和描述符读取会停用。关闭镜像子阶段后，需要完整镜像的计算描述符覆盖和 PreSkin 应用会停用。游戏原生 D3D12 调用仍照常提交。
 
 `texture_hash_eager` 默认开启。关闭后，普通贴图拷贝仍按提交顺序使旧哈希失效，运行时查到缺失哈希后会在后续合法的拷贝或状态转换处按需采样。狩猎、着色器转储、F8 和 MCP 定点采集保留自身的采集行为。依赖原生贴图内容哈希的模组可能要等一次后续采样才能匹配。
 
@@ -98,7 +98,7 @@ Mod 键可以用 `tap`、`press` 和 `release`。对 Hold 键使用一对 press/
 
 F8 和 MCP 的帧抓取需要启用 `descriptor_history`，从下一个 Present 边界开始记录一帧的描述符历史。关闭常态 CBV 记录后，抓取仍可使用连续记录的 SRV、UAV 等视图元数据。历史以捕获开始时可用的视图为起点，未记录的绑定可能显示为未知。
 
-给使用原生 GPU 骨骼快照和贴图直绑的模组设置 `descriptor_native_palette_views = 1` 时，DX12 关闭全局槽记录和物理镜像，保留原生骨骼生产者需要的缓冲 SRV、UAV 槽信息。该模式在启动时确定。通过 F10 关闭 `descriptor_heap` 后，需重启游戏才能恢复原生视图跟踪。任意描述符槽匹配、旧贴图换绑和完整 F8 使用常规模式。
+给使用原生 GPU 骨骼快照和贴图直绑的模组设置 `descriptor_native_palette_views = 1` 时，DX12 关闭全局槽记录和物理镜像，保留原生骨骼生产者需要的缓冲 SRV、UAV 槽信息。该模式在启动时确定。通过 F10 关闭 `descriptor_heap` 后，需重启游戏才能恢复原生视图跟踪。任意描述符槽匹配和完整 F8 使用常规模式。
 
 `dx12_frame_timeline` 读取 F8 中的 draw/dispatch 顺序、命令列表、PSO、着色器、资源与输出绑定，并统计各阶段着色器关联的调用次数。`dx12_bindings(call_index=...)` 可分页查看某次调用的全部已记录绑定。`dx12_command_list_execution` 用 resource_trace 的 submit 事件号读取该次提交中的录制步骤，包括 GPU 拷贝、资源转换、PSO 和输出设置。
 

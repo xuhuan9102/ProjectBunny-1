@@ -353,24 +353,8 @@ static bool TryGetRuntimePreSkinBindings(
 			DX12_PROF_COUNT("Rm.PreSkinValidateNoBindingsInvalidated");
 		return false;
 	}
-	// Descriptor-heap identity is binding *location*, not binding content, and
-	// only this codebase rotates it under its own feet: the mod's
-	// SyncDescriptorHeaps (ModRuntime/DX12DrawSrvReplacementUtils.h:215-239 ->
-	// DX12CommandListRuntime::SetDescriptorHeaps) swaps the bound CBV/SRV/UAV
-	// heap ~6 times per frame to run a patched dispatch, and SetDescriptorHeaps
-	// clears every root table + rewrites the table bases whenever the identity
-	// changes. The snapshot taken on the game's heap was therefore rejected by
-	// a bare pointer compare on the very next dispatch (measured 24.3/frame),
-	// even though the game had already re-bound its tables and every observed
-	// slot still held the same descriptor content.
-	//
-	// So: heap equality alone no longer decides. When the observed roots have
-	// been re-bound (every one live and heap-resolved), the observed slots are
-	// re-read at their CURRENT table locations - the loop below already does
-	// exactly that whenever the table bases moved - and only a genuine content
-	// change (valueId) still fails. When re-binding is not possible the heap
-	// change is still a hard failure under the original counter name, plus
-	// Rm.PreSkinValidateHeapRelocUnresolvable to name the reason.
+	// After a heap change, revalidate each observed slot at its current table
+	// location. A missing root binding or a changed value invalidates the snapshot.
 	const bool heapMigrated =
 		runtimeState->resolvedCompute.bindingsHeap !=
 			runtimeState->cbvSrvUavHeap;

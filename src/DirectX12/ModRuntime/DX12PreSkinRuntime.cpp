@@ -2031,6 +2031,8 @@ void DX12ModRunPresentMaintenance()
 }
 
 
+constexpr UINT PreSkinDescriptorRingInitialCapacity = 4096;
+
 bool EnsurePreSkinDescriptorRingLocked(
 	ID3D12Device *device, ID3D12GraphicsCommandList *commandList, UINT requiredDescriptors,
 	D3D12_CPU_DESCRIPTOR_HANDLE *cpuBase,
@@ -2181,7 +2183,7 @@ bool EnsurePreSkinDescriptorRingLocked(
 			gPreSkinDescriptorRing.offset,
 			requiredDescriptors,
 			PreSkinDescriptorRingInitialCapacity,
-			PreSkinDescriptorRingMaximumCapacity);
+			D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1);
 		ReleaseSRWLockExclusive(&gPreSkinDescriptorRingLock);
 		if (!capacityToCreate)
 			return false;
@@ -2297,9 +2299,6 @@ void ClearPreSkinRuntimeState()
 	// cache. Do not move this clear into DX12ModBeginFrame: consumer command lists
 	// can legitimately be recorded after Present while referring to the previous
 	// producer's original GPU VA.
-// The draw-SRV persistent mirror cache holds dedicated descriptor heaps
-// created on this device; drop them on the same ownership boundary.
-DX12DrawSrvReplacementUtils::ClearDrawSrvMirrorCache();
 	ClearPreSkinOutputResizeCache();
 	ReleasePreSkinReleaseBatch(&releaseBatch);
 }
@@ -4924,9 +4923,7 @@ bool ApplyPreSkinBindingPatchLocked(
 	// teardown) undid it before the GPU ever executed the dispatch, so the
 	// replacement was invisible or frame-dependent (the twitching). Mirror
 	// the compute tables into the private ring heap, patch only the mirrored
-	// UAV slot, and rebind the root tables - recorded commands, ordered with
-	// the dispatch on the GPU timeline exactly like the draw-SRV mirror and
-	// the match_cs clone-table path.
+	// UAV slot, and rebind the root tables before recording the dispatch.
 	static thread_local std::vector<DX12PreSkinTableCopy> tlsVlrTables;
 	std::vector<DX12PreSkinTableCopy> &tables = tlsVlrTables;
 	CollectPreSkinTableCopies(cbvs, srvs, binding, &tables);
