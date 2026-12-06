@@ -2,9 +2,21 @@
 #include "DX12DispatchCommandLists.h"
 #include "Config/DX12CpuCommandLists.h"
 #include "DX12ShaderFixIndex.h"
+#include <cstddef>
+#include <memory_resource>
+
+struct DX12DispatchList;
+
+struct DX12DispatchRunTarget {
+	const DX12DispatchList *list = nullptr;
+	const Bunny::DX12CustomShaderElementSpec *shader = nullptr;
+	Bunny::CommandFrameLimit *limit = nullptr;
+	bool customShader = false;
+};
 
 struct DX12DispatchList : Bunny::PhasedCommandList {
 	DX12InterpretedTextureActionsPlan prePlan, postPlan;
+	std::vector<DX12DispatchRunTarget> preRuns, postRuns;
 };
 
 struct DX12DispatchPrograms {
@@ -16,9 +28,9 @@ struct DX12DispatchPrograms {
 struct DX12DispatchCommandPlan {
 	std::shared_ptr<const DX12DispatchPrograms> programs;
 	UINT64 generation;
-	const std::wstring *direct = nullptr;
-	std::vector<const std::wstring *> regex;
-	std::optional<std::vector<const std::wstring *>> dxilPatchRegex;
+	const DX12DispatchList *direct = nullptr;
+	std::vector<const DX12DispatchList *> regex;
+	std::optional<std::vector<const DX12DispatchList *>> dxilPatchRegex;
 };
 
 namespace {
@@ -168,10 +180,34 @@ void OrderCallerUavs(ID3D12GraphicsCommandList *list)
 	list->ResourceBarrier(1, &barrier);
 }
 
-const std::wstring *FindRoot(const DX12DispatchPrograms &programs, const std::wstring &name)
+const DX12DispatchList *FindRoot(const DX12DispatchPrograms &programs, const std::wstring &name)
 {
 	auto it = programs.lists.find(Bunny::IniDocumentText::ToLower(name));
-	return it != programs.lists.end() && (!it->second.pre.empty() || !it->second.post.empty()) ? &it->first : nullptr;
+	return it != programs.lists.end() && (!it->second.pre.empty() || !it->second.post.empty()) ? &it->second : nullptr;
+}
+
+std::vector<DX12DispatchRunTarget> LinkRuns(const DX12DispatchPrograms &programs,
+	const std::vector<Bunny::CommandListAction> &actions)
+{
+	std::vector<DX12DispatchRunTarget> runs;
+	for (size_t index = 0; index < actions.size(); ++index) {
+		const auto &action = actions[index];
+		if (action.kind != Bunny::CommandListActionKind::Run)
+			continue;
+		if (runs.empty())
+			runs.resize(actions.size());
+		auto &target = runs[index];
+		const auto name = Bunny::IniDocumentText::ToLower(action.commandList);
+		if (const auto list = programs.lists.find(name); list != programs.lists.end())
+			target.list = &list->second;
+		target.customShader = Bunny::IsCpuCustomShader(action.commandList);
+		if (!target.customShader)
+			continue;
+		if (const auto shader = programs.shaders.find(name); shader != programs.shaders.end())
+			target.shader = &shader->second;
+		target.limit = Bunny::FindCommandFrameLimit(programs.frameLimits.get(), name);
+	}
+	return runs;
 }
 }
 
@@ -203,10 +239,12 @@ std::shared_ptr<const DX12DispatchPrograms> DX12CompileDispatchPrograms(
 		std::erase_if(body->second.pre, declaration);
 		std::erase_if(body->second.post, declaration);
 	}
-	// Capture the game tables and root addresses before Dispatch, including on frames without a live readback.
+	// Both maps are complete. A recording owns its program, including these targets, across reloads.
 	for (auto &[name, body] : programs->lists) {
 		body.prePlan = BuildDx12InterpretedTextureActionsPlan(body.pre, true);
 		body.postPlan = BuildDx12InterpretedTextureActionsPlan(body.post, true);
+		body.preRuns = LinkRuns(*programs, body.pre);
+		body.postRuns = LinkRuns(*programs, body.post);
 	}
 	const auto bindsSlot = [](const auto &action) {
 		return action.kind == Bunny::CommandListActionKind::SetConstantBuffer ||
@@ -255,7 +293,7 @@ std::shared_ptr<const DX12DispatchCommandPlan> DX12ModCompileDispatchCommands(
 	// Preserve the original constant-time skip path when it is the sole command.
 	const bool hasRegex = !plan.regex.empty() || (plan.dxilPatchRegex && !plan.dxilPatchRegex->empty());
 	if (plan.direct && !hasRegex && unconditionalSkip) {
-		const auto &body = plan.programs->lists.at(*plan.direct);
+		const auto &body = *plan.direct;
 		if (body.pre.size() == 1 && body.pre.front().kind == Bunny::CommandListActionKind::HandlingSkip && body.post.empty())
 			plan.direct = nullptr;
 	}
@@ -278,8 +316,10 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 	DispatchRecording recording(list);
 	auto &shader = recording.shader;
 	bool computeSucceeded = false;
-	std::unordered_map<const Bunny::PhasedCommandList *, Bunny::CommandListExecution> frames;
-	const auto frameFor = [&](const Bunny::PhasedCommandList &body) -> Bunny::CommandListExecution & {
+	alignas(std::max_align_t) std::byte frameStorage[4096];
+	std::pmr::monotonic_buffer_resource frameMemory(frameStorage, sizeof(frameStorage));
+	std::pmr::unordered_map<const DX12DispatchList *, Bunny::CommandListExecution> frames(&frameMemory);
+	const auto frameFor = [&](const DX12DispatchList &body) -> Bunny::CommandListExecution & {
 		auto [it, inserted] = frames.try_emplace(&body);
 		if (it->second.running)
 			return it->second;
@@ -403,16 +443,13 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			ApplyDx12CommandVmAction(vm, action, false, plan.programs->frameLimits.get());
 		}
 	};
-	const auto runChild = [&](const Bunny::CommandListAction &action, bool post, const auto &run,
-		MigotoCommandVmUtils::State &caller) {
+	const auto runChild = [&](const DX12DispatchRunTarget &target, const Bunny::CommandListAction &action,
+		bool post, const auto &run, MigotoCommandVmUtils::State &caller) {
 		bool completed = true;
-		if (Bunny::IsCpuCustomShader(action.commandList)) {
+		if (target.customShader) {
 			computeSucceeded = false;
-			const auto name = Bunny::IniDocumentText::ToLower(action.commandList);
-			const auto spec = plan.programs->shaders.find(name);
-			auto *limit = Bunny::FindCommandFrameLimit(plan.programs->frameLimits.get(), name);
-			if (spec != plan.programs->shaders.end() && (!limit || limit->Enter())) {
-				DispatchShaderCall child{spec->second};
+			if (target.shader && (!target.limit || target.limit->Enter())) {
+				DispatchShaderCall child{*target.shader};
 				if (child.spec.localComputeIniParams)
 					child.parameters.resize(Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count * 4);
 				const auto parent = std::exchange(shader, &child);
@@ -431,16 +468,24 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 		size_t &index, const Bunny::CommandListAction &action) {
 		return prepared && (post ? body.postPlan : body.prePlan).ApplyComputeAction(vm, index, action);
 	};
-	const auto phase = [&](bool post) {
-		const auto run = [&](const std::wstring &root) {
-			return Bunny::RunPhasedCommandList(plan.programs->lists, root, post, frameFor,
-				[](const auto &) { return true; }, apply, 0, runChild, applyPrepared);
+	const auto runBody = [&](const auto &self, const DX12DispatchList *body, bool post, unsigned depth) -> bool {
+		if (!body || depth > Bunny::MaxCommandListDepth)
+			return true;
+		const auto &targets = post ? body->postRuns : body->preRuns;
+		const auto invoke = [&](size_t index, const Bunny::CommandListAction &action, MigotoCommandVmUtils::State &caller) {
+			const auto &target = targets[index];
+			const auto run = [&](bool childPost) { return self(self, target.list, childPost, depth + 1); };
+			return runChild(target, action, post, run, caller);
 		};
-		if (plan.direct && !run(*plan.direct))
+		return Bunny::RunPhasedCommandListBody(*body, post, frameFor, apply, invoke, applyPrepared);
+	};
+	const auto phase = [&](bool post) {
+		const auto run = [&](const DX12DispatchList *root) { return runBody(runBody, root, post, 0); };
+		if (plan.direct && !run(plan.direct))
 			return;
 		if (linkRegex)
 			for (const auto *root : regex)
-				if (!run(*root))
+				if (!run(root))
 					break;
 	};
 	phase(false);
