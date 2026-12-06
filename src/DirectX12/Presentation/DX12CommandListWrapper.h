@@ -740,9 +740,9 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			if (DX12HotPathState::NeedsPreSkinProbe(flags))
 				DX12CommandListRuntime::BumpIaContentEpoch(&mRuntimeState);
 			ID3D12Resource *dstResource =
-				DX12WrapperRuntimeUtils::UnwrapResource(pDstBuffer);
+				DX12Wrapper::UnwrapResource(pDstBuffer);
 			ID3D12Resource *srcResource =
-				DX12WrapperRuntimeUtils::UnwrapResource(pSrcBuffer);
+				DX12Wrapper::UnwrapResource(pSrcBuffer);
 			InvalidateIaSamples(dstResource);
 			DX12ModRecordNativePaletteCopy(mCommandList, dstResource, DstOffset, srcResource, SrcOffset, NumBytes);
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))

@@ -15,6 +15,7 @@ namespace DX12WrapperDetail
 			: WrapperBase(pipelineState)
 		{
 			mPipelineState = pipelineState;
+			interfaceTable.Publish(this);
 			RegisterWrapperPointer(static_cast<ID3D12Object*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12DeviceChild*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12Pageable*>(this));
@@ -99,9 +100,17 @@ namespace DX12WrapperDetail
 			return mPipelineState->GetCachedBlob(ppBlob);
 		}
 
+		static ID3D12PipelineState *TryUnwrap(ID3D12PipelineState *state)
+		{
+			return interfaceTable.Matches(state) ? static_cast<PipelineStateWrapper *>(state)->mPipelineState : nullptr;
+		}
+
 	public:
 		std::atomic<long> mRefCount{1};
 		ID3D12PipelineState *mPipelineState = nullptr;
+
+	private:
+		inline static WrapperInterfaceIdentity<ID3D12PipelineState> interfaceTable;
 	};
 
 	class RootSignatureWrapper final : public ID3D12RootSignature, public WrapperBase
@@ -111,6 +120,7 @@ namespace DX12WrapperDetail
 			: WrapperBase(rootSignature)
 		{
 			mRootSignature = rootSignature;
+			interfaceTable.Publish(this);
 			RegisterWrapperPointer(static_cast<ID3D12Object*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12DeviceChild*>(this));
 			RegisterWrapperPointer(static_cast<ID3D12RootSignature*>(this));
@@ -190,6 +200,14 @@ namespace DX12WrapperDetail
 	public:
 		std::atomic<long> mRefCount{1};
 		ID3D12RootSignature *mRootSignature = nullptr;
+
+		static ID3D12RootSignature *TryUnwrap(ID3D12RootSignature *signature)
+		{
+			return interfaceTable.Matches(signature) ? static_cast<RootSignatureWrapper *>(signature)->mRootSignature : nullptr;
+		}
+
+	private:
+		inline static WrapperInterfaceIdentity<ID3D12RootSignature> interfaceTable;
 	};
 
 	class QueryHeapWrapper final : public ID3D12QueryHeap, public WrapperBase

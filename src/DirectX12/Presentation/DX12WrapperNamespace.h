@@ -17,6 +17,9 @@ namespace DX12Wrapper
 	bool WrapDXGIFactoryResult(REFIID riid, void **factory);
 	bool WrapDXGISwapChainResult(REFIID riid, void **swapChain);
 	IUnknown *Unwrap(IUnknown *object);
+	ID3D12PipelineState *UnwrapPipelineState(ID3D12PipelineState *state);
+	ID3D12RootSignature *UnwrapRootSignature(ID3D12RootSignature *signature);
+	ID3D12Resource *UnwrapResource(ID3D12Resource *resource);
 	ID3D12Resource *UnwrapBarrierResource(ID3D12Resource *resource);
 	void Shutdown();
 }

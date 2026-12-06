@@ -91,8 +91,7 @@ public:
 	static ID3D12PipelineState *UnwrapPipelineState(ID3D12PipelineState *pipelineState)
 	{
 		DX12_PROF_STAGE_BEGIN(UnwrapObj);
-		ID3D12PipelineState *result =
-			reinterpret_cast<ID3D12PipelineState*>(UnwrapD3D12Child(pipelineState));
+		ID3D12PipelineState *result = DX12Wrapper::UnwrapPipelineState(pipelineState);
 		DX12_PROF_STAGE_END(UnwrapObj);
 		return result;
 	}
@@ -115,7 +114,7 @@ public:
 
 	static ID3D12RootSignature *UnwrapRootSignature(ID3D12RootSignature *rootSignature)
 	{
-		return reinterpret_cast<ID3D12RootSignature*>(UnwrapD3D12Child(rootSignature));
+		return DX12Wrapper::UnwrapRootSignature(rootSignature);
 	}
 
 	static ID3D12StateObject *UnwrapStateObject(ID3D12StateObject *stateObject)

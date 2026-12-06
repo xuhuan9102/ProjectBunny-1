@@ -988,20 +988,15 @@ void DX12CommandListRuntime::RememberPipelineState(
 	state->pipelineBindingGeneration = 0;
 	state->cachedCsHashValid = false;
 	state->cachedCsHash = 0;
+	state->dispatchDecision.Reset();
 	state->pipelineState = pipelineState;
 	DX12CommandListRuntime::InvalidateResolvedDrawPlan(state);
-	if (!pipelineState) {
-		state->cachedCsHash = 0;
-		state->cachedCsHashValid = false;
-	}
 
-	// Resolve immutable PSO policy at the state transition, matching DX11's
-	// current-shader model. Draw/dispatch then consume command-list-local state.
+	// Draw consumes the decision at the binding boundary. Dispatch resolves
+	// its decision on demand so graphics-only binds need no compute lookup.
 	const UINT64 flags = DX12HotPathState::HookWorkFlags;
 	const bool shaderOverrides =
 		(flags & DX12HotPathState::FLAG_SHADER_OVERRIDES) != 0;
-	const bool preSkinProbe =
-		(flags & DX12HotPathState::FLAG_PRE_SKIN_PROBE) != 0;
 	// A build replaces the complete decision (cache assignment or a setter
 	// that calls Reset itself). Pre-clearing it doubled the plan-array clears
 	// on every PSO switch. Disabled consumers still need an explicit reset.
@@ -1011,13 +1006,6 @@ void DX12CommandListRuntime::RememberPipelineState(
 		state->drawDecision.Reset();
 	if (state->drawDecision.indexedDrawCandidates)
 		DX12CommandListRuntime::PrepareBoundIndexVerdict(state);
-	if (shaderOverrides || preSkinProbe) {
-		state->dispatchDecision = BuildDispatchDecision(pipelineState, shaderOverrides, preSkinProbe);
-		state->cachedCsHash = state->dispatchDecision.computeShaderHash;
-		state->cachedCsHashValid = state->dispatchDecision.hasComputeShader;
-	} else {
-		state->dispatchDecision.Reset();
-	}
 }
 
 void DX12CommandListRuntime::RememberPipelineState(
@@ -2138,8 +2126,18 @@ bool DX12CommandListRuntime::RememberGraphicsRootSignature(
 		return firstObservation;
 
 	state->graphicsRootSignature = rootSignature;
+	// Inactive resident tables are already empty. Rebinding a table writes
+	// its full identity and refreshes its cached heap resolution.
+	UINT remainingTables = state->graphicsRootTableValidCount;
+	for (auto &table : state->graphicsRootTables) {
+		if (!remainingTables)
+			break;
+		if (table.valid) {
+			table = RootTableState();
+			--remainingTables;
+		}
+	}
 	for (UINT root = 0; root < MaxRootParameters; ++root) {
-		state->graphicsRootTables[root] = RootTableState();
 		state->graphicsRootDescriptors[root] = RootDescriptorState();
 		// Same marker-only clear as the command-list Reset above: the constant
 		// payload arrays (332B per root) are only read while valid==true, and

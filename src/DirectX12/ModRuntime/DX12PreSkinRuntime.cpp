@@ -6537,8 +6537,7 @@ bool DX12ModHasPreSkinOutputResizeBindings()
 // consumer record on opposite sides of that boundary.
 bool DX12ModHasPreSkinOutputResizeCacheEntries()
 {
-	return InterlockedCompareExchange(
-		&gHasPreSkinOutputResizeCacheEntriesFast, 0, 0) != 0;
+	return ReadAcquire(&gHasPreSkinOutputResizeCacheEntriesFast) != 0;
 }
 
 
@@ -6592,8 +6591,7 @@ bool DX12ModHasPreSkinIaRedirectTargets()
 	if (gHasPreSkinOutputResizeBindings.load(std::memory_order_acquire) ||
 		DX12ModHasPreSkinOutputResizeCacheEntries())
 		return true;
-	return InterlockedCompareExchange(
-		&gHasPreSkinRedirectTargetRangesFast, 0, 0) != 0;
+	return ReadAcquire(&gHasPreSkinRedirectTargetRangesFast) != 0;
 }
 
 
@@ -6607,8 +6605,7 @@ bool DX12ModHasUnenumerablePreSkinRedirectTargets()
 {
 	if (gHasVertexLimitRaiseConfigs != 0)
 		return true;
-	return InterlockedCompareExchange(
-		&gHasUnenumerablePreSkinRedirectTargets, 0, 0) != 0;
+	return ReadAcquire(&gHasUnenumerablePreSkinRedirectTargets) != 0;
 }
 
 

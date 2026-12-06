@@ -289,11 +289,31 @@ bool WrapD3D12DeviceResult(REFIID riid, void **device)
 		return WrapperBase::UnwrapObject(object);
 	}
 
+	ID3D12PipelineState *UnwrapPipelineState(ID3D12PipelineState *state)
+	{
+		if (auto *native = PipelineStateWrapper::TryUnwrap(state))
+			return native;
+		return static_cast<ID3D12PipelineState *>(WrapperBase::UnwrapObject(state));
+	}
+
+	ID3D12RootSignature *UnwrapRootSignature(ID3D12RootSignature *signature)
+	{
+		if (auto *native = RootSignatureWrapper::TryUnwrap(signature))
+			return native;
+		return static_cast<ID3D12RootSignature *>(WrapperBase::UnwrapObject(signature));
+	}
+
+	ID3D12Resource *UnwrapResource(ID3D12Resource *resource)
+	{
+		if (auto *native = ResourceWrapper::TryUnwrap(resource))
+			return native;
+		return static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(resource));
+	}
+
 	ID3D12Resource *UnwrapBarrierResource(ID3D12Resource *resource)
 	{
 		if (!DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::LookupBarrierResources))
-			if (auto *native = ResourceWrapper::TryUnwrap(resource))
-				return native;
+			return UnwrapResource(resource);
 		return static_cast<ID3D12Resource *>(WrapperBase::UnwrapObject(resource));
 	}
 

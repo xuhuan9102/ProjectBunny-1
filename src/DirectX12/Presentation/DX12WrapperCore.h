@@ -540,6 +540,34 @@ namespace DX12WrapperDetail
 		return DX12Wrapper::WrapD3D12AuxiliaryResult(riid, object);
 	}
 
+	template<class Interface>
+	class WrapperInterfaceIdentity
+	{
+	public:
+		void Publish(Interface *wrapper)
+		{
+			if (!mTable.load(std::memory_order_relaxed))
+				mTable.store(ReadTable(wrapper), std::memory_order_release);
+		}
+
+		bool Matches(Interface *object) const
+		{
+			const void *table = mTable.load(std::memory_order_acquire);
+			return object && table && ReadTable(object) == table;
+		}
+
+	private:
+		static const void *ReadTable(Interface *object)
+		{
+			// Windows COM interfaces start with their method table.
+			const void *table;
+			std::memcpy(&table, object, sizeof(table));
+			return table;
+		}
+
+		std::atomic<const void *> mTable{nullptr};
+	};
+
 	class WrapperBase
 	{
 		struct UnwrapCacheEntry
