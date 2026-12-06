@@ -8751,7 +8751,9 @@ void TestNativeComputeTables(ID3D12Device *device, bool renderedClock = false)
 			"result.Store(0, input.Load(0) + bias + sharedResult.Load(0)); }";
 		std::ofstream config(ini);
 		config << "[CommandListDirect]\nrun=CustomShaderDirect\nif compute_dispatch_succeeded\n"
-			"vb0=ResourceResult\nendif\n[CustomShaderDirect]\ncs=sum.hlsl\ncompute_native_inputs=cs-cb0, cs-t0, cs-u1\n"
+			"vb0=ResourceResult\nendif\n"
+			"[CommandListCheckResult]\nif ResourceResult->size == 4\nhandling=skip\nendif\n"
+			"[CustomShaderDirect]\ncs=sum.hlsl\ncompute_native_inputs=cs-cb0, cs-t0, cs-u1\n"
 			"compute_recording_context=cs-cb13" << (renderedClock ? ", rendered" : "") <<
 			"\ncompute_shared_uavs=cs-u2\n"
 			"cs-u0=ResourceResult\ncs-u2=ResourceSharedResult\ndispatch=1,1,1\n"
@@ -8845,6 +8847,12 @@ void TestNativeComputeTables(ID3D12Device *device, bool renderedClock = false)
 	const UINT frame = static_cast<UINT>(renderedClock ? DX12RuntimeState::GetRenderedFrameCount() :
 		DX12RuntimeState::GetPresentCount());
 	auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+	const auto resultAvailable = [&](ID3D12GraphicsCommandList *commandList) {
+		DX12ModIaReplacement probe;
+		RunNamedCommandList(device, commandList, L"CommandListCheckResult", &probe, nullptr);
+		return probe.skip;
+	};
+	Require(!resultAvailable(native), "an unpublished result has no size");
 	DX12ModIaReplacement replacement;
 	DX12CommandListExecutor executor(device, native, {}, {}, &replacement);
 	executor.RunCommandListLinks(Bunny::CommandListLinks{{}, {L"CommandListDirect"}, {}}, true);
@@ -8852,6 +8860,10 @@ void TestNativeComputeTables(ID3D12Device *device, bool renderedClock = false)
 	Require(!DX12StageGates::CompleteLogical() && buffer && replacement.vertexBuffers.size() == 1 &&
 		replacement.vertexBuffers[0].BufferLocation == buffer->view.resource->GetGPUVirtualAddress(),
 		"record the GPU result using opaque native descriptor handles");
+	Require(resultAvailable(native), "a later command sees the published byte size in the same recording");
+	List other(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+	Require(!resultAvailable(other.list.Get()), "a distinct command list cannot see a published result");
+	Check(other.list->Close());
 	DX12ModIaReplacement repeated;
 	DX12CommandListExecutor repeatExecutor(device, native, {}, {}, &repeated);
 	const unsigned previousVariants = DX12RecordingVariants::Mask();
@@ -8891,6 +8903,10 @@ void TestNativeComputeTables(ID3D12Device *device, bool renderedClock = false)
 	const D3D12_CONSTANT_BUFFER_VIEW_DESC updated{otherConstants->GetGPUVirtualAddress(), 256};
 	device->CreateConstantBufferView(&updated, {cpuBase + 2 * stride});
 	Require(read() == 51 + frame, "replay follows the native table without a CPU descriptor lookup or copy");
+	Check(recording.allocator->Reset());
+	Check(list->Reset(recording.allocator.Get(), nullptr));
+	Require(!resultAvailable(native), "reset invalidates the prior published size");
+	Check(list->Close());
 	DX12StageGates::effective.store(coverage, std::memory_order_relaxed);
 }
 
@@ -11174,13 +11190,48 @@ struct DX12RecordingConditionTestInputs
 	uint64_t bytes = 7684480;
 	unsigned targets = 4;
 	std::vector<unsigned> reads;
+	mutable std::vector<std::wstring> resourceReads;
 };
 
 static void TestRecordingConditions()
 {
+	const std::wstring outerList = L"CommandListDrawOuter";
+	DX12CustomComputeSession *sessionStorage = nullptr;
+	{
+		DX12CommandListExecutor outer(nullptr, nullptr, {}, {}, nullptr);
+		Require(outer.EnterCommandList(outerList) && !outer.EnterCommandList(outerList),
+			"a recording rejects recursion without owning another copy of the list name");
+		outer.EnsureComputeSession();
+		sessionStorage = outer.mComputeSession.get();
+		outer.mComputeSession->parametersWritten = true;
+		outer.mComputeSession->snapshots.emplace(L"resourcecached", DX12ComputeBufferSnapshot{});
+		outer.mComputeResources.emplace(std::make_pair(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0u), DX12ComputeResourceRef{});
+		outer.mCurrentIaState.hasIndexBuffer = true;
+		outer.mCurrentIaState.vertexBuffers.push_back({});
+		DX12CommandListExecutor inner(nullptr, nullptr, {}, {}, nullptr);
+		inner.EnsureComputeSession();
+		Require(inner.mComputeSession.get() != sessionStorage && inner.EnterCommandList(outerList) &&
+			inner.mComputeResources.empty() && inner.mCurrentIaState.vertexBuffers.empty(),
+			"a nested executor gets independent draw and compute scratch");
+		inner.LeaveCommandList();
+		outer.LeaveCommandList();
+	}
+	{
+		DX12CommandListExecutor next(nullptr, nullptr, {}, {}, nullptr);
+		Require(!next.mComputeSession && next.mComputeResources.empty() && !next.mCurrentIaState.hasIndexBuffer &&
+			next.mCurrentIaState.vertexBuffers.empty() && next.EnterCommandList(outerList), "reuse scratch with no prior recorded bindings");
+		next.EnsureComputeSession();
+		Require(next.mComputeSession.get() == sessionStorage && next.mComputeSession->snapshots.empty() &&
+			!next.mComputeSession->parametersWritten, "reuse the CPU session without stale snapshots or uploaded parameters");
+		next.LeaveCommandList();
+	}
+	Require(Bunny::DX12ResourceAliasStore::AliasTarget(L"\tReF   ResourceMixedCase\r\n") == L"ResourceMixedCase" &&
+		Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(L"ResourceMixedCase") == L"ResourceMixedCase" &&
+		Bunny::DX12ResourceAliasStore::AliasTarget(L"ref\tResourceMixedCase").empty(),
+		"recognize a mixed-case ref keyword while retaining resource spelling and token boundaries");
 	using Vm = MigotoCommandVmUtils;
 	const unsigned previousVariants = DX12RecordingVariants::Mask();
-	DX12RecordingVariants::Set(static_cast<unsigned>(DX12RecordingVariants::Option::PreparedVariables));
+	DX12RecordingVariants::Set(0);
 	DX12RecordingConditionTestInputs legacyInput, compiledInput;
 	Vm::State legacy, compiled;
 	const auto configure = [](Vm::State &vm, DX12RecordingConditionTestInputs &input) {
@@ -11190,11 +11241,13 @@ static void TestRecordingConditions()
 			return _wcsicmp(name.c_str(), L"ResourceMissing") != 0;
 		};
 		vm.resourceProperty = [](const void *data, const std::wstring &name, std::wstring_view, migoto::ResourceProperty property) -> std::optional<float> {
+			const auto &input = *static_cast<const DX12RecordingConditionTestInputs *>(data);
+			input.resourceReads.push_back(Bunny::IniDocumentText::ToLower(name));
 			if (property != migoto::ResourceProperty::ByteSize || !_wcsicmp(name.c_str(), L"ResourceUnavailable"))
 				return std::nullopt;
 			if (!_wcsicmp(name.c_str(), L"ResourceMissing"))
 				return 0.0f;
-			return static_cast<float>(static_cast<const DX12RecordingConditionTestInputs *>(data)->bytes);
+			return static_cast<float>(input.bytes);
 		};
 		vm.pixelSrvProperty = [](void *data, unsigned slot, Vm::PixelSrvProperty property) -> uint64_t {
 			auto &input = *static_cast<DX12RecordingConditionTestInputs *>(data);
@@ -11205,7 +11258,7 @@ static void TestRecordingConditions()
 	configure(legacy, legacyInput);
 	configure(compiled, compiledInput);
 	const std::wstring lines[] = {
-		L"if ResourceBodyVertices->size == 7684480 && compute_dispatch_succeeded",
+		L"if ResourceBodyVertices->size == 7684480 && ResourceOther->size > 0 && compute_dispatch_succeeded",
 		L"if draw_rt_count() == 4 && ps_declares_texture(3) && ps_declares_texture(4) && ps_declares_texture(6)",
 		L"elif ps_declares_texture(2)",
 		L"else",
@@ -11221,8 +11274,7 @@ static void TestRecordingConditions()
 		auto condition = DX12RecordingCondition::Compile(line, L"yixuan");
 		Require(condition.has_value(), "compile a complete branch");
 		if (line.find(L"if ") != std::wstring::npos)
-			Require(condition->HasTypedExpression() == (line.find(L"->") == std::wstring::npos),
-				"recording predicates preserve shared resource property validation");
+			Require(condition->HasTypedExpression(), "compile simple resource size and draw predicates");
 		plan.push_back(std::move(*condition));
 	}
 	for (unsigned frame = 0; frame < 4; ++frame) {
@@ -11234,17 +11286,23 @@ static void TestRecordingConditions()
 			Require(legacy.Active() == compiled.Active() && legacy.branches.size() == compiled.branches.size(),
 				"compiled predicates preserve each active branch across recordings");
 			Require(legacyInput.reads == compiledInput.reads, "compiled predicates preserve resource query order");
+			Require(legacyInput.resourceReads == compiledInput.resourceReads,
+				"compiled size conditions preserve named resource read order");
 		}
 	}
-	for (const auto *line : {L"if ResourceMissing->size == 0", L"if ResourceUnavailable->size == 0"}) {
+	for (const auto *line : {L"if ResourceMissing->size == 0", L"if ResourceUnavailable->size == 0",
+			L"if ResourceBodyVertices->size > 0 || ResourceMissing->size == 0"}) {
 		const auto condition = DX12RecordingCondition::Compile(line, L"yixuan");
-		Require(condition && !condition->HasTypedExpression(), "resource queries use the shared evaluator");
+		Require(condition && condition->HasTypedExpression(), "compile named size validation");
 		legacy.ApplyControlFlow(line, L"yixuan");
 		condition->Apply(compiled, L"yixuan");
 		Require(!legacy.Active() && !compiled.Active(), "undeclared or unavailable resource cannot match zero size");
+		Require(legacyInput.resourceReads == compiledInput.resourceReads,
+			"an undeclared operand rejects the expression before any resource read");
 		legacy.ApplyControlFlow(L"endif", L"yixuan");
 		compiled.ApplyControlFlow(L"endif", L"yixuan");
 	}
+	DX12RecordingVariants::Set(static_cast<unsigned>(DX12RecordingVariants::Option::PreparedVariables));
 	const auto wardrobe = DX12RecordingCondition::Compile(L"if $WaRdRoBe == 2", L"yixuan");
 	Require(wardrobe && wardrobe->HasTypedExpression(), "precompute a qualified user variable lookup");
 	Vm::SetGlobal(L"$wardrobe", 2.0);

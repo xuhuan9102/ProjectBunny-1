@@ -227,8 +227,7 @@ static const wchar_t *SectionPrefixFromList(
 		const SectionPrefixEntry &entry = entries[i];
 		if (!entry.isPrefix)
 			continue;
-		std::wstring prefix = entry.prefix;
-		if (IniDocumentText::ToLower(section).rfind(IniDocumentText::ToLower(prefix), 0) == 0)
+		if (_wcsnicmp(section.c_str(), entry.prefix, wcslen(entry.prefix)) == 0)
 			return entry.prefix;
 	}
 	return nullptr;
@@ -272,10 +271,11 @@ inline std::wstring IniDocumentText::ResolveNamespacedSectionReference(
 	if (ref.empty())
 		return L"";
 
-	if (IniDocumentText::ToLower(ref).rfind(IniDocumentText::ToLower(prefix) + L"\\", 0) == 0)
-		return ref;
-	if (IniDocumentText::ToLower(ref).rfind(IniDocumentText::ToLower(prefix), 0) == 0)
+	if (_wcsnicmp(ref.c_str(), prefix.c_str(), prefix.size()) == 0) {
+		if (ref.size() > prefix.size() && ref[prefix.size()] == L'\\')
+			return ref;
 		return IniDocumentText::MakeNamespacedSectionName(ref, iniNamespace);
+	}
 	return IniDocumentText::MakeNamespacedSectionName(prefix + ref, iniNamespace);
 }
 

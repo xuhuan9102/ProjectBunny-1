@@ -2755,6 +2755,12 @@ std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12G
 		if (texture != session->writtenTextures.end())
 			return DX12ViewProperty(texture->second->resource.Get(), texture->second->format, property);
 	}
+	const auto *state = DX12CommandListRuntime::GetStatePtrFast(native);
+	if (state && state->recordingComputeResources) {
+		const auto *buffer = FindPublishedRecordingBuffer(*state->recordingComputeResources, key);
+		if (buffer)
+			return ReadBufferProperty((*buffer)->view, property);
+	}
 	std::shared_ptr<const DX12TextureView> view;
 	const auto result = DX12DrawTextureCaptureUtils::ReadNamedView(device, nullptr, nullptr, resource, view);
 	if (result == DX12NamedTextureResult::Resolved && view)

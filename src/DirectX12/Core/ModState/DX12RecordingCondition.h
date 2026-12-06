@@ -13,7 +13,7 @@ class DX12RecordingCondition
 {
 	using Vm = MigotoCommandVmUtils;
 
-	enum class Input { Literal, Variable, ComputeSucceeded, RenderTargetCount, DeclaresTexture };
+	enum class Input { Literal, Variable, ComputeSucceeded, RenderTargetCount, DeclaresTexture, ResourceSize };
 	enum class Compare { Truth, Not, Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual };
 
 	struct Operand
@@ -24,7 +24,7 @@ class DX12RecordingCondition
 		std::wstring name;
 		std::wstring qualifiedName;
 
-		float Read(const Vm::ExpressionContext &context, bool prepared, bool preparedNamespace) const
+		float Read(const Vm::ExpressionContext &context, bool prepared, bool preparedNamespace, bool *propertiesValid) const
 		{
 			switch (input) {
 			case Input::Literal: return literal;
@@ -35,6 +35,15 @@ class DX12RecordingCondition
 			case Input::ComputeSucceeded:
 				return prepared ? static_cast<float>(context.computeDispatchSucceeded) :
 					static_cast<float>(Vm::LookupVariable(context, name));
+			case Input::ResourceSize:
+				if (*propertiesValid) {
+					const auto value = context.resourceProperty(context.resourceContext, name, context.iniNamespace,
+						migoto::ResourceProperty::ByteSize);
+					if (value)
+						return *value;
+					*propertiesValid = false;
+				}
+				return 0.f;
 			case Input::RenderTargetCount:
 			case Input::DeclaresTexture:
 				const bool targets = input == Input::RenderTargetCount;
@@ -53,10 +62,11 @@ class DX12RecordingCondition
 		Operand lhs, rhs;
 		Compare compare = Compare::Truth;
 
-		bool Evaluate(const Vm::ExpressionContext &context, bool prepared, bool preparedNamespace) const
+		bool Evaluate(const Vm::ExpressionContext &context, bool prepared, bool preparedNamespace,
+			bool *propertiesValid = nullptr) const
 		{
-			const float left = lhs.Read(context, prepared, preparedNamespace);
-			const float right = rhs.Read(context, prepared, preparedNamespace);
+			const float left = lhs.Read(context, prepared, preparedNamespace, propertiesValid);
+			const float right = rhs.Read(context, prepared, preparedNamespace, propertiesValid);
 			switch (compare) {
 			case Compare::Truth: return Vm::Truthy(left);
 			case Compare::Not: return !Vm::Truthy(left);
@@ -121,6 +131,7 @@ class DX12RecordingCondition
 	std::wstring expression;
 	std::wstring preparedNamespace;
 	std::vector<Term> terms;
+	std::vector<std::wstring> resourceDeclarations;
 	std::shared_ptr<const GroupedExpression> grouped;
 	bool isAnd = false;
 	size_t safePrefix = 0;
@@ -137,6 +148,11 @@ class DX12RecordingCondition
 		if (text.empty())
 			return {};
 		Operand result;
+		if (text.starts_with(L"resource") && text.ends_with(L"->size")) {
+			result.input = Input::ResourceSize;
+			result.name = Trim(text.substr(0, text.size() - 6));
+			return result;
+		}
 		if (text == L"compute_dispatch_succeeded") {
 			result.input = Input::ComputeSucceeded;
 			result.name = text;
@@ -175,6 +191,8 @@ class DX12RecordingCondition
 		text = Trim(text);
 		for (size_t i = 0; i < text.size(); ++i) {
 			const wchar_t c = text[i];
+			if (c == L'>' && i && text[i - 1] == L'-')
+				continue;
 			const bool equal = i + 1 < text.size() && text[i + 1] == L'=';
 			Compare op;
 			switch (c) {
@@ -299,16 +317,27 @@ class DX12RecordingCondition
 			return grouped->Evaluate(grouped->root, context, iniNamespace == preparedNamespace, maySkip);
 		}
 		const auto context = vm.Context(iniNamespace);
+		bool propertiesValid = true;
+		if (!resourceDeclarations.empty()) {
+			if (context.iniEvaluation != Vm::IniEvaluation::Runtime || context.requireDeclaredVariables)
+				return vm.EvaluateBool(expression, iniNamespace);
+			if (!context.resourceDeclared || !context.resourceProperty)
+				return false;
+			for (const auto &name : resourceDeclarations)
+				if (!context.resourceDeclared(name, iniNamespace))
+					return false;
+		}
 		const bool prepared = preparedKeys || DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::PreparedVariables);
 		const bool usePreparedNamespace = prepared && iniNamespace == preparedNamespace;
 		if (terms.size() == 1)
-			return terms.front().Evaluate(context, prepared, usePreparedNamespace);
+			return terms.front().Evaluate(context, prepared, usePreparedNamespace, &propertiesValid) && propertiesValid;
 
 		const auto allow = context.initializing ? context.initializing->shortcuts :
 			Vm::runtimeShortcuts.load(std::memory_order_acquire);
 		const size_t prefix = allow && allow() ? safePrefix : 0;
 		return EvaluateChain(terms.size(), prefix, isAnd,
-			[&](size_t i) { return terms[i].Evaluate(context, prepared, usePreparedNamespace); });
+			[&](size_t i) { return terms[i].Evaluate(context, prepared, usePreparedNamespace, &propertiesValid); }) &&
+			propertiesValid;
 	}
 
 public:
@@ -335,13 +364,23 @@ public:
 			// Keep the original expression for the general evaluator. The typed
 			// path does not need its leading spaces when finding logical chains.
 			const std::wstring text(Trim(result.expression));
-			// The shared VM validates named declarations before reading properties
-			// and rejects expressions whose property lookup fails.
-			if (text.find(L"->") != text.npos)
-				return result;
 			const auto syntax = Vm::ExpressionParser::AnalyzeSyntax(text);
 			if (syntax->valid) {
 				result.CompileTerms(text, *syntax);
+				if (text.find(L"->") != text.npos) {
+					const auto supported = [](const Operand &operand) {
+						return operand.input == Input::Literal || operand.input == Input::ResourceSize ||
+							operand.input == Input::ComputeSucceeded;
+					};
+					// Preserve the shared VM's up-front declaration checks and
+					// keep mixed or grouped property expressions on the VM.
+					if (!syntax->namedResources.empty() && std::all_of(result.terms.begin(), result.terms.end(),
+						[&](const Term &term) { return supported(term.lhs) && supported(term.rhs); }))
+						result.resourceDeclarations = syntax->namedResources;
+					else
+						result.terms.clear();
+					return result;
+				}
 				if (result.terms.empty() && text.find(L'(') != text.npos) {
 					auto program = std::make_shared<GroupedExpression>();
 					if (const auto root = result.CompileGroupedOperand(text, *syntax, 0, text.size(), *program)) {

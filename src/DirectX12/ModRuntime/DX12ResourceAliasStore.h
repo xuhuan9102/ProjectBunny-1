@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <string_view>
 #include <string>
 #include <unordered_map>
 
@@ -130,11 +131,15 @@ public:
 	// other ini token.
 	static std::wstring AliasTarget(const std::wstring &value)
 	{
-		const std::wstring text = MigotoIniCommandListUtils::Trim(value);
-		if (text.size() < 5 ||
-		    MigotoIniCommandListUtils::ToLower(text.substr(0, 4)) != L"ref ")
-			return L"";
-		return MigotoIniCommandListUtils::Trim(text.substr(4));
+		constexpr std::wstring_view spaces = L" \t\r\n";
+		const std::wstring_view text(value);
+		const auto first = text.find_first_not_of(spaces);
+		if (first == text.npos || text.size() - first < 5 || _wcsnicmp(text.data() + first, L"ref ", 4))
+			return {};
+		const auto start = text.find_first_not_of(spaces, first + 4);
+		if (start == text.npos)
+			return {};
+		return std::wstring(text.substr(start, text.find_last_not_of(spaces) - start + 1));
 	}
 
 	// Binding-value normalization: strips the optional DX11 "ref " prefix so
@@ -142,8 +147,8 @@ public:
 	// ("ps-tN = ref ResourceX" binds exactly like "ps-tN = ResourceX").
 	static std::wstring BindingNameWithoutRefPrefix(const std::wstring &value)
 	{
-		const std::wstring target = AliasTarget(value);
-		return target.empty() ? value : target;
+		auto target = AliasTarget(value);
+		return target.empty() ? value : std::move(target);
 	}
 
 	mutable std::mutex mMutex; // const Resolve() locks

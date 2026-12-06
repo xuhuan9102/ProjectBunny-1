@@ -79,6 +79,17 @@ struct DX12RecordingComputeTexture;
 class DX12CustomComputeSession
 {
 public:
+	void ResetForReuse()
+	{
+		parameters.Reset();
+		clearCpuHeap.Reset();
+		retained.clear();
+		snapshots.clear();
+		writtenBuffers.clear();
+		writtenTextures.clear();
+		parametersWritten = false;
+	}
+
 	Microsoft::WRL::ComPtr<ID3D12Resource> parameters;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> clearCpuHeap;
 	std::unordered_set<IUnknown *> retained;

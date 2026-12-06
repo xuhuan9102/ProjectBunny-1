@@ -202,8 +202,11 @@ public:
 		UINT mips = 0;
 	};
 	std::vector<PixelSrvMetadata> originalPixelSrvMetadata;
-	std::vector<std::wstring> commandListStack;
-	std::unordered_set<std::wstring> commandListStackSet;
+	std::vector<std::wstring_view> commandListStack;
+	DX12IaHashState currentIa;
+	std::unordered_map<UINT, std::wstring> pixelShaderResourceNames;
+	DX12DispatchSlotMap computeResources;
+	std::unique_ptr<DX12CustomComputeSession> spareComputeSession;
 	std::array<std::vector<float>, 17> computeIniParamsByDepth;
 	std::vector<Bunny::CommandListTarget> descriptorTargetScratch;
 	std::vector<DX12TextureOverrideMatch> targetMatchScratch;
@@ -229,7 +232,9 @@ public:
 	void Reset()
 	{
 		commandListStack.clear();
-		commandListStackSet.clear();
+		currentIa.vertexBuffers.clear();
+		pixelShaderResourceNames.clear();
+		computeResources.clear();
 		descriptorTargetScratch.clear();
 		targetMatchScratch.clear();
 		graphicsSrvBindings.clear();
@@ -365,7 +370,7 @@ public:
 		  mPendingResourceViews(pendingResourceViews),
 		  mScratch(AcquireScratch(&mScratchPooled, &mFallbackScratch)),
 		  mCommandListStack(mScratch->commandListStack),
-		  mCommandListStackSet(mScratch->commandListStackSet),
+		  mCurrentIaState(mScratch->currentIa),
 		  mDescriptorTargetScratch(mScratch->descriptorTargetScratch),
 		  mTargetMatchScratch(mScratch->targetMatchScratch),
 		  mGraphicsSrvBindings(mScratch->graphicsSrvBindings),
@@ -373,7 +378,9 @@ public:
 		  mGraphicsSrvBindingsByTarget(mScratch->graphicsSrvBindingsByTarget),
 		  mGraphicsSrvTextureOverrideCache(mScratch->graphicsSrvTextureOverrideCache),
 		  mShaderResourceOverrideBindingsByTarget(mScratch->shaderResourceOverrideBindingsByTarget),
-		  mTargetTextureOverrideCache(mScratch->targetTextureOverrideCache)
+		  mTargetTextureOverrideCache(mScratch->targetTextureOverrideCache),
+		  mPixelShaderResourceNames(mScratch->pixelShaderResourceNames),
+		  mComputeResources(mScratch->computeResources)
 	{
 		mVm.call = call;
 		mVm.resourceContext = this;
@@ -412,7 +419,6 @@ public:
 		}
 		mCurrentIaState = iaState;
 		mCommandListStack.reserve(8);
-		mCommandListStackSet.reserve(8);
 		mDescriptorTargetScratch.reserve(8);
 		mTargetMatchScratch.reserve(8);
 		mGraphicsSrvBindings.reserve(32);
@@ -425,9 +431,31 @@ public:
 
 	~DX12CommandListExecutor()
 	{
+		if (mComputeSession) {
+			mComputeSession->ResetForReuse();
+			mScratch->spareComputeSession = std::move(mComputeSession);
+		}
 		mScratch->Reset();
 		if (mScratchPooled)
 			--ScratchDepth;
+	}
+
+	void SetIndependentDrawIa(const DX12ActiveIaState &ia, uint32_t indexHash)
+	{
+		mCurrentIaState.hasIndexBuffer = ia.hasIndexBuffer;
+		mCurrentIaState.indexView = ia.indexBuffer;
+		mCurrentIaState.indexHash = indexHash;
+		mCurrentIaState.vertexBuffers.clear();
+		for (UINT slot = 0; slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++slot)
+			if (ia.hasVertexBuffer[slot])
+				mCurrentIaState.vertexBuffers.push_back({slot, 0, ia.vertexBuffers[slot]});
+	}
+
+	void EnsureComputeSession()
+	{
+		if (!mComputeSession)
+			mComputeSession = mScratch->spareComputeSession ? std::move(mScratch->spareComputeSession) :
+				std::make_unique<DX12CustomComputeSession>();
 	}
 
 	void EnableGameShaderOverrides() { mGameShaderOverrides = true; }
@@ -1590,8 +1618,7 @@ public:
 	bool DispatchCustomShader(const Bunny::DX12CustomShaderElementSpec &spec, const std::array<UINT, 3> &groups,
 		const float *localIniParams, UINT64 generation, const DX12NamedDispatchOffset *indirect = nullptr)
 	{
-		if (!mComputeSession)
-			mComputeSession = std::make_unique<DX12CustomComputeSession>();
+		EnsureComputeSession();
 		return DX12RunCustomCompute(mDevice, mCommandList, spec, mComputeResources, groups, *mComputeSession,
 			localIniParams, generation, indirect);
 	}
@@ -2055,8 +2082,7 @@ public:
 		observedDynamicCommandState = true;
 		if (!mExecuteCommands || !action.clearValues || !mDevice || !mCommandList)
 			return;
-		if (!mComputeSession)
-			mComputeSession = std::make_unique<DX12CustomComputeSession>();
+		EnsureComputeSession();
 		if (DX12ClearNamedComputeBuffer(mDevice, mCommandList, action.resource, *action.clearValues, *mComputeSession, generation))
 			mChanged = true;
 	}
@@ -2070,8 +2096,7 @@ public:
 	void ApplyIndexSample(const std::wstring &name, bool typed, bool reuse,
 		Bunny::ResourceCopyAdmission &admission, const DrawCallParameters &call)
 	{
-		if (!mComputeSession)
-			mComputeSession = std::make_unique<DX12CustomComputeSession>();
+		EnsureComputeSession();
 		if (call.type == DrawCall::DrawIndexedInstanced &&
 			DX12CaptureCustomComputeIndices(mCommandList, name, call.FirstIndex, call.IndexCount,
 				*mComputeSession, &admission, typed, reuse)) {
@@ -2118,8 +2143,7 @@ public:
 			const auto region = migoto::ReadBufferRegion(offsetBytes, lengthBytes);
 			if (!region || !start.ok || !length.ok)
 				return;
-			if (!mComputeSession)
-				mComputeSession = std::make_unique<DX12CustomComputeSession>();
+			EnsureComputeSession();
 			if (action.target.kind == Bunny::CommandListTargetKind::VertexBuffer) {
 				ID3D12Resource *allocation = nullptr;
 				if (const auto *view = VertexViewForRegion(action.target.slot, allocation))
@@ -2167,8 +2191,7 @@ public:
 				!Bunny::MigotoCommandListParser::ParseTarget(source, &target) ||
 				target.kind != Bunny::CommandListTargetKind::VertexBuffer || target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
 				return;
-			if (!mComputeSession)
-				mComputeSession = std::make_unique<DX12CustomComputeSession>();
+			EnsureComputeSession();
 			const auto name = Bunny::IniDocumentText::Trim(action.resource);
 			auto view = runtime->ia.vertexBuffers[target.slot];
 			if (rows && view.StrideInBytes)
@@ -2216,8 +2239,7 @@ public:
 			const bool copyNamed = MigotoIniCommandListUtils::StartsWithI(source, L"Resource");
 			if (mExecuteCommands && mDevice && mCommandList &&
 				(palette ? copyVertex : (copyConstant || copyNamed || (!recording && copyVertex)))) {
-				if (!mComputeSession)
-					mComputeSession = std::make_unique<DX12CustomComputeSession>();
+				EnsureComputeSession();
 				bool copied = false;
 				if (copyVertex) {
 					const auto *vertex = FindIaVertexSlot(mCurrentIaState, target.slot);
@@ -2744,21 +2766,17 @@ public:
 	{
 		if (name.empty())
 			return true;
-		std::pair<std::unordered_set<std::wstring>::iterator, bool> inserted =
-			mCommandListStackSet.insert(name);
-		if (inserted.second) {
-			mCommandListStack.push_back(name);
-			return true;
-		}
-		return false;
+		if (std::find(mCommandListStack.begin(), mCommandListStack.end(), std::wstring_view(name)) != mCommandListStack.end())
+			return false;
+		// Callers own the section name until the corresponding LeaveCommandList.
+		mCommandListStack.emplace_back(name);
+		return true;
 	}
 
 	void LeaveCommandList()
 	{
-		if (!mCommandListStack.empty()) {
-			mCommandListStackSet.erase(mCommandListStack.back());
+		if (!mCommandListStack.empty())
 			mCommandListStack.pop_back();
-		}
 	}
 
 	ID3D12Device *mDevice = nullptr;
@@ -2769,7 +2787,6 @@ public:
 	std::vector<DX12ModIaReplacement::GameVertexBinding> mGameVertexBuffers;
 	void SetGameVertexBuffer(UINT slot, std::optional<DX12ComputeBufferSnapshot> snapshot, UINT &invalidSlots);
 	void RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name, ID3D12Resource *written);
-	DX12IaHashState mCurrentIaState;
 	DX12ModIaReplacement *mReplacement = nullptr;
 	std::vector<DX12PendingResourceViewRequest> *mPendingResourceViews = nullptr;
 	bool mChanged = false;
@@ -2790,8 +2807,8 @@ public:
 	std::unique_ptr<DX12CommandListExecutorScratch> mFallbackScratch;
 	bool mScratchPooled = false;
 	DX12CommandListExecutorScratch *mScratch = nullptr;
-	std::vector<std::wstring> &mCommandListStack;
-	std::unordered_set<std::wstring> &mCommandListStackSet;
+	std::vector<std::wstring_view> &mCommandListStack;
+	DX12IaHashState &mCurrentIaState;
 	std::vector<Bunny::CommandListTarget> &mDescriptorTargetScratch;
 	std::vector<DX12TextureOverrideMatch> &mTargetMatchScratch;
 	std::vector<DX12CurrentShaderResourceBinding> &mGraphicsSrvBindings;
@@ -2816,8 +2833,8 @@ public:
 		mTextureOverrideRuntimeSnapshot;
 	// Current pixel shader-resource assignments by slot ("ps-t100 = X" seen
 	// so far in this run), captured for custom element draws.
-	std::unordered_map<UINT, std::wstring> mPixelShaderResourceNames;
-	DX12DispatchSlotMap mComputeResources;
+	std::unordered_map<UINT, std::wstring> &mPixelShaderResourceNames;
+	DX12DispatchSlotMap &mComputeResources;
 	std::unique_ptr<DX12CustomComputeSession> mComputeSession;
 	std::vector<migoto::InputLayoutElementOverride> mPendingLayout;
 	DX12CallerInputLayout mActiveLayout;

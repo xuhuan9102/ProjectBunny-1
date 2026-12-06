@@ -1821,16 +1821,9 @@ bool DX12ModPrepareIndependentIndexedDraw(ID3D12GraphicsCommandList *list,
 	}
 	if (!device)
 		return false;
-	DX12IaHashState ia;
-	ia.hasIndexBuffer = true;
-	ia.indexView = ib;
-	ia.indexHash = hash;
-	for (UINT slot = 0; slot < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
-		if (runtime.ia.hasVertexBuffer[slot])
-			ia.vertexBuffers.push_back({slot, 0, runtime.ia.vertexBuffers[slot]});
-	}
 	auto &output = replacement.emplace();
-	DX12CommandListExecutor executor(device, list, ia, call, &output);
+	DX12CommandListExecutor executor(device, list, {}, call, &output);
+	executor.SetIndependentDrawIa(runtime.ia, hash);
 	DX12TextureOverrideMatch match;
 	match.config = selected->config;
 	match.preRuntimeEffect = selected->preRuntimeEffect;
