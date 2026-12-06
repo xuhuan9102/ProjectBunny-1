@@ -151,6 +151,13 @@ private:
 	std::vector<ComPtr<ReservedSrvEntry>> entries;
 };
 
+struct DrawSrvLease
+{
+	const DX12TextureView *view;
+	D3D12_GPU_DESCRIPTOR_HANDLE handle;
+	ComPtr<ReservedSrvEntry> lease;
+};
+
 ComPtr<ReservedSrvSlots> GetSlots(ID3D12DescriptorHeap *heap)
 {
 	const auto read = [heap] {
@@ -1090,7 +1097,7 @@ public:
 	std::vector<OriginalGraphicsTable> originalTables;
 	std::vector<RootDescriptorState> originalDescriptors;
 	std::vector<RootConstantsState> originalConstants;
-	std::vector<std::vector<D3D12_GPU_DESCRIPTOR_HANDLE>> replacements;
+	std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> replacements;
 
 	void CaptureOriginalArguments(const CommandListBindingState &snapshot)
 	{
@@ -1354,8 +1361,10 @@ static std::shared_ptr<const DX12DirectDrawBatch> PrepareDirectDrawBatch(
 	auto result = std::make_shared<DX12DirectDrawBatch>();
 	result->pipeline = pipeline;
 	result->original = snapshot.pipelineState;
-	result->replacements.resize(patches.size());
-	std::vector<ComPtr<ReservedSrvEntry>> slotLeases;
+	result->replacements.reserve(patches.size() * pipeline->slots.size());
+	// All views in these patches stay alive until preparation ends. Hold the
+	// first lease for each view so repeated materials resolve the same slot.
+	std::vector<DrawSrvLease> slotLeases;
 	slotLeases.reserve(keys.size());
 	const UINT stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	for (size_t draw = 0; draw < patches.size(); ++draw) {
@@ -1365,13 +1374,18 @@ static std::shared_ptr<const DX12DirectDrawBatch> PrepareDirectDrawBatch(
 			const auto patch = std::find_if(patches[draw].begin(), patches[draw].end(),
 				[&](const Patch &item) { return KeyFor(item) == slot.key; });
 			if (patch != patches[draw].end()) {
-				auto lease = reserved->Resolve(device.Get(), snapshot.cbvSrvUavHeap, *patch, handle);
-				if (!lease)
-					return reject("Rm.DirectDrawSrvSlotUnavailable");
-				if (std::none_of(slotLeases.begin(), slotLeases.end(), [&](const auto &item) { return item.Get() == lease.Get(); }))
-					slotLeases.push_back(std::move(lease));
+				const auto *view = patch->textureView.get();
+				const auto cached = std::ranges::find(slotLeases, view, &DrawSrvLease::view);
+				if (cached != slotLeases.end()) {
+					handle = cached->handle;
+				} else {
+					auto lease = reserved->Resolve(device.Get(), snapshot.cbvSrvUavHeap, *patch, handle);
+					if (!lease)
+						return reject("Rm.DirectDrawSrvSlotUnavailable");
+					slotLeases.push_back({view, handle, std::move(lease)});
+				}
 			}
-			result->replacements[draw].push_back(handle);
+			result->replacements.push_back(handle);
 		}
 	}
 	result->CaptureOriginalArguments(snapshot);
@@ -1380,7 +1394,7 @@ static std::shared_ptr<const DX12DirectDrawBatch> PrepareDirectDrawBatch(
 		RetainPreSkinDescriptorHeapForCommandList(list, snapshot.cbvSrvUavHeap);
 		DX12RetainRecordedPipelineObject(list, runtime, snapshot.cbvSrvUavHeap);
 		for (const auto &lease : slotLeases)
-			RetainDirectDrawSlot(list, runtime, lease.Get());
+			RetainDirectDrawSlot(list, runtime, lease.lease.Get());
 		DX12RetainRecordedPipelineObject(list, runtime, pipeline->root.Get());
 		DX12RetainRecordedPipelineObject(list, runtime, pipeline->pso.Get());
 	}
@@ -1460,9 +1474,11 @@ void DX12BindDirectDrawBatch(ID3D12GraphicsCommandList *list, const DX12DirectDr
 		batch.ApplyOriginalArguments(list);
 	}
 	DX12_PROF_STAGE_SCOPE(DirectDrawBindPatchedTables);
-	for (size_t i = 0; i < batch.pipeline->slots.size(); ++i) {
-		const auto gpu = batch.replacements[draw][i];
-		if (draw == 0 || gpu.ptr != batch.replacements[draw - 1][i].ptr) {
+	const auto slotCount = batch.pipeline->slots.size();
+	const auto first = draw * slotCount;
+	for (size_t i = 0; i < slotCount; ++i) {
+		const auto gpu = batch.replacements[first + i];
+		if (draw == 0 || gpu.ptr != batch.replacements[first + i - slotCount].ptr) {
 			DX12_PROF_COUNT("Rm.DirectDrawPatchedTableBindings");
 			list->SetGraphicsRootDescriptorTable(batch.pipeline->slots[i].targetRoot, gpu);
 		}

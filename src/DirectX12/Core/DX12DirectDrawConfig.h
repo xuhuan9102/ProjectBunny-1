@@ -6,7 +6,7 @@
 namespace DX12DirectDraw
 {
 inline std::atomic<bool> reserveSlotsAtCreation{false};
-inline constexpr UINT MinimumReservation = 64;
+inline constexpr UINT MinimumReservation = 128;
 inline constexpr UINT MaximumReservation = 4096;
 inline std::atomic<UINT> nextHeapReservation{MinimumReservation};
 inline constexpr GUID LogicalHeapCount{0x823016ad, 0x87fa, 0x4799, {0x9b, 0x28, 0x50, 0x20, 0x96, 0x58, 0xd1, 0x8e}};
