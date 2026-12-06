@@ -317,19 +317,25 @@ bool DX12GpuDrawArgumentPage::Capture(ID3D12GraphicsCommandList *list,
 	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || view.resourceOffset > desc.Width ||
 		view.byteWidth > desc.Width - view.resourceOffset)
 		return false;
-	if (!page || alignedBytes > pageSize - used) {
+	const bool allowBoundsWrite = bool(draw.bounds);
+	if (!page || (allowBoundsWrite && !pageAllowsBoundsWrite) || alignedBytes > pageSize - used) {
 		ComPtr<ID3D12Device> device;
 		if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
 			return false;
-		// Recycled pages need no transition because capture and validation restore the argument state.
-		auto next = draw.bounds ? ComPtr<ID3D12Resource>{} : DX12AcquireRecordedDrawArgumentPage(device.Get(), list);
-		if (!next)
+		// Both copy and GPU bounds validation restore INDIRECT_ARGUMENT. A
+		// writable page can use the same allocator lifetime with separate flags.
+		auto next = DX12AcquireRecordedDrawArgumentPage(device.Get(), list, allowBoundsWrite);
+		if (!next) {
+			DX12_PROF_COUNT(allowBoundsWrite ? "Rm.RecordingIndexedDrawArgumentPageFallback" :
+				"Rm.RecordingDrawArgumentPageFallback");
 			next = CreateBuffer(device.Get(), pageSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-				draw.bounds ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
+				allowBoundsWrite ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
+		}
 		if (!next)
 			return false;
 		page = std::move(next);
 		used = 0;
+		pageAllowsBoundsWrite = allowBoundsWrite;
 	}
 	view.resourceOffset += byteOffset;
 	auto barrier = BufferTransition(page.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);

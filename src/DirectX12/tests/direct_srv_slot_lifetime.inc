@@ -239,17 +239,26 @@ void TestDirectSrvSlotLifetime(ID3D12Device *device)
 		constexpr UINT64 pageBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 		const auto stream = DX12AuditAcquireRecordedStreamBuffer(device, native(arguments), pageBytes);
 		const auto firstPage = DX12AcquireRecordedDrawArgumentPage(device, native(arguments));
+		const auto firstIndexedPage = DX12AcquireRecordedDrawArgumentPage(device, native(arguments), true);
 		Require(stream && firstPage && stream != firstPage,
 			"argument and stream pages with different starting states remain separate");
+		Require(firstIndexedPage && firstIndexedPage != firstPage && firstIndexedPage != stream &&
+			(firstIndexedPage->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+			"guarded indexed draws lease a separate UAV argument page");
 		Check(arguments.list->Close());
 		Check(arguments.list->Reset(arguments.allocator.Get(), nullptr));
 		const auto secondPage = DX12AcquireRecordedDrawArgumentPage(device, native(arguments));
+		const auto secondIndexedPage = DX12AcquireRecordedDrawArgumentPage(device, native(arguments), true);
 		Require(secondPage && firstPage != secondPage, "an earlier recording keeps its argument page before allocator reset");
+		Require(secondIndexedPage && secondIndexedPage != firstIndexedPage,
+			"resetting only the list leaves the guarded argument page leased");
 		Check(arguments.list->Close());
 		Check(arguments.allocator->Reset());
 		Check(arguments.list->Reset(arguments.allocator.Get(), nullptr));
 		Require(DX12AcquireRecordedDrawArgumentPage(device, native(arguments)) == firstPage,
 			"the completed allocator can reopen the same argument page");
+		Require(DX12AcquireRecordedDrawArgumentPage(device, native(arguments), true) == firstIndexedPage,
+			"the completed allocator also reuses the guarded indexed page");
 		Check(arguments.list->Close());
 	}
 	Require(resolve(scratch, secondPatch, handle) && handle.ptr == firstHandle.ptr, "both allocator resets release the slot");

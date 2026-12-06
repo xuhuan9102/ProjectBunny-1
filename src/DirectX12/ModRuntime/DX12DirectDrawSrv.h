@@ -32,7 +32,7 @@ void DX12ResetRecordedStreamBuffers(ID3D12CommandAllocator *allocator);
 Microsoft::WRL::ComPtr<ID3D12Resource> DX12AcquireRecordedComputeBuffer(ID3D12Device *device,
 	ID3D12GraphicsCommandList *list, UINT64 bytes);
 Microsoft::WRL::ComPtr<ID3D12Resource> DX12AcquireRecordedDrawArgumentPage(ID3D12Device *device,
-	ID3D12GraphicsCommandList *list);
+	ID3D12GraphicsCommandList *list, bool allowBoundsWrite = false);
 bool DX12QueueDirectDrawTexture(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const Bunny::CommandListTarget &target, const std::wstring &resourceName, UINT64 generation,
 	std::shared_ptr<DX12DirectDrawPatchList> &patches);

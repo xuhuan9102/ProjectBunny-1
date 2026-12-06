@@ -55,6 +55,7 @@ public:
 private:
 	Microsoft::WRL::ComPtr<ID3D12Resource> page;
 	UINT used = 0;
+	bool pageAllowsBoundsWrite = false;
 };
 
 // Preserve GPU-written arguments before the shader can overwrite their source.

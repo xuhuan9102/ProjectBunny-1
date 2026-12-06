@@ -543,6 +543,7 @@ constexpr GUID recordedStreamBuffersKey{0xd6e75a07, 0xbb56, 0x400b, {0x8f,0xfd,0
 std::atomic<UINT> recordedStreamPools{0};
 std::atomic<UINT64> recordedScratchBytes{0};
 std::atomic<UINT64> recordedLargeComputeBytes{0};
+std::atomic<UINT64> recordedIndexedDrawArgumentBytes{0};
 
 struct RecordedStreamBuffer
 {
@@ -573,6 +574,7 @@ public:
 	{
 		recordedScratchBytes.fetch_sub(allocatedBytes, std::memory_order_relaxed);
 		recordedLargeComputeBytes.fetch_sub(largeAllocatedBytes, std::memory_order_relaxed);
+		recordedIndexedDrawArgumentBytes.fetch_sub(indexedDrawAllocatedBytes, std::memory_order_relaxed);
 		recordedStreamPools.fetch_sub(1, std::memory_order_relaxed);
 	}
 
@@ -582,6 +584,8 @@ public:
 		DX12_PROF_STAGE_SCOPE(DirectDrawAcquireStreamBuffer);
 		const bool stream = flags == D3D12_RESOURCE_FLAG_NONE && initialState == D3D12_RESOURCE_STATE_COMMON;
 		const bool drawArguments = initialState == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+		if (drawArguments && (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+			return AcquireIndexedDrawArgumentPage(device);
 		const UINT64 allocationBytes = AlignedBytes(bytes);
 		// Stream Output and its SRV use the requested byte count, so they can
 		// share backing buffers across different index counts. Keep the UAV
@@ -639,6 +643,8 @@ public:
 
 	void Reset()
 	{
+		for (auto &page : indexedDrawPages)
+			page.used = false;
 		for (auto &entry : entries) {
 			if (entry.bytes > MaximumBytes)
 				entry.idleResets = entry.used ? 0 : entry.idleResets + 1;
@@ -661,6 +667,33 @@ public:
 	static constexpr UINT64 MaximumComputeBufferBytes = 16 * 1024 * 1024;
 
 private:
+	ComPtr<ID3D12Resource> AcquireIndexedDrawArgumentPage(ID3D12Device *device)
+	{
+		constexpr UINT64 pageBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+		constexpr UINT64 totalBudget = 16 * 1024 * 1024;
+		for (auto &page : indexedDrawPages) {
+			if (page.used)
+				continue;
+			if (page.resource) {
+				DX12_PROF_COUNT("Rm.RecordingIndexedDrawArgumentPageReused");
+			} else {
+				if (!ReserveRecordedScratchBytes(recordedIndexedDrawArgumentBytes, pageBytes, totalBudget))
+					return {};
+				page.resource = AllocateVertexStreamBuffer(device, pageBytes, D3D12_HEAP_TYPE_DEFAULT,
+					D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+				if (!page.resource) {
+					recordedIndexedDrawArgumentBytes.fetch_sub(pageBytes, std::memory_order_relaxed);
+					return {};
+				}
+				indexedDrawAllocatedBytes += pageBytes;
+				DX12_PROF_COUNT("Rm.RecordingIndexedDrawArgumentPageAllocated");
+			}
+			page.used = true;
+			return page.resource;
+		}
+		return {};
+	}
+
 	static UINT64 AlignedBytes(UINT64 bytes)
 	{
 		constexpr UINT64 alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
@@ -693,8 +726,11 @@ private:
 	UINT64 allocatedBytes = 0;
 	UINT64 additionalStreamBytes = 0;
 	UINT64 largeAllocatedBytes = 0;
+	UINT64 indexedDrawAllocatedBytes = 0;
 	size_t largeEntries = 0;
 	std::vector<RecordedStreamBuffer> entries;
+	// Bounds-check pages keep their own quota so sampling streams can still use their full budget.
+	std::array<RecordedStreamBuffer, 4> indexedDrawPages;
 };
 
 ComPtr<RecordedStreamBuffers> FindRecordedStreamBuffers(ID3D12CommandAllocator *allocator)
@@ -1226,11 +1262,13 @@ ComPtr<ID3D12Resource> DX12AcquireRecordedComputeBuffer(ID3D12Device *device, ID
 		ComPtr<ID3D12Resource>{};
 }
 
-ComPtr<ID3D12Resource> DX12AcquireRecordedDrawArgumentPage(ID3D12Device *device, ID3D12GraphicsCommandList *list)
+ComPtr<ID3D12Resource> DX12AcquireRecordedDrawArgumentPage(ID3D12Device *device, ID3D12GraphicsCommandList *list,
+	bool allowBoundsWrite)
 {
 	const auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
 	return runtime ? AcquireRecordedStreamBuffer(device, *runtime, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
-		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) : ComPtr<ID3D12Resource>{};
+		allowBoundsWrite ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE,
+		D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) : ComPtr<ID3D12Resource>{};
 }
 
 #ifdef PROJECTBUNNY_DX12_AUDIT
