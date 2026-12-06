@@ -6,6 +6,8 @@
 #include "IaBufferElementCount.h"
 
 #include <array>
+#include <atomic>
+#include <future>
 #include <mutex>
 
 
@@ -89,24 +91,59 @@ ID3D12Device *AcquireModDeviceFast(ID3D12GraphicsCommandList *commandList, ID3D1
 	return AcquireModDevice(commandList);
 }
 
+namespace {
+struct ResourcePreloadItem
+{
+	const Bunny::ResourceMap::value_type *source;
+	DX12ResidentResourceBuildResult prepared;
+};
+}
+
 DX12LoadedResourceMap DX12PrepareModResources(ID3D12Device *device, const Bunny::ResourceMap &resources,
 	const std::wstring &baseDir, std::vector<std::wstring> &warnings)
 {
-	DX12LoadedResourceMap ready;
-	for (const auto &[name, config] : resources) {
+	std::vector<ResourcePreloadItem> items;
+	for (const auto &resource : resources) {
+		const auto &config = resource.second;
 		const auto type = Bunny::IniDocumentText::ToLower(config.type);
 		if ((config.filename.empty() && config.data.empty()) || type.starts_with(L"rw") ||
 			config.recordingComputeResource)
 			continue;
-		DX12ResidentResourceBuildResult prepared;
-		if (DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(config)) {
-			prepared.resource.name = name;
-			prepared.resource.path = ResolveResourcePath(config, baseDir, false);
-			prepared.resource.failed = !DX12DdsTextureLoadUtils::EnsureTextureSrv(device, config.colorSpace,
-				&prepared.resource, false);
-		} else {
-			BuildLoadedBufferResource(device, name, config, baseDir, &prepared);
+		items.push_back({&resource, {}});
+	}
+	std::atomic_size_t next{0};
+	const auto prepare = [&] {
+		for (size_t index = next.fetch_add(1, std::memory_order_relaxed); index < items.size();
+			index = next.fetch_add(1, std::memory_order_relaxed)) {
+			auto &item = items[index];
+			const auto &[name, config] = *item.source;
+			auto &prepared = item.prepared;
+			if (DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(config)) {
+				prepared.resource.name = name;
+				prepared.resource.path = ResolveResourcePath(config, baseDir, false);
+				prepared.resource.failed = !DX12DdsTextureLoadUtils::EnsureTextureSrv(device, config.colorSpace,
+					&prepared.resource, false);
+			} else {
+				BuildLoadedBufferResource(device, name, config, baseDir, &prepared);
+			}
 		}
+	};
+	std::future<void> worker;
+	if (items.size() > 1) {
+		try {
+			worker = std::async(std::launch::async, prepare);
+		} catch (const std::system_error &) {
+			DX12_LOG("DX12ResourcePreload", "stage=worker_unavailable");
+		}
+	}
+	prepare();
+	if (worker.valid())
+		worker.get();
+
+	DX12LoadedResourceMap ready;
+	for (auto &item : items) {
+		const auto &[name, config] = *item.source;
+		auto &prepared = item.prepared;
 		if (prepared.resource.failed)
 			warnings.push_back(L"DX12 resource preload failed: " + config.originalSection);
 		ready.emplace(name, std::move(prepared.resource));

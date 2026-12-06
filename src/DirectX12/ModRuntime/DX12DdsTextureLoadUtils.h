@@ -103,6 +103,7 @@ public:
 		ID3D12GraphicsCommandList *list = nullptr;
 		UINT64 busyUntilFence = 0; // 0 = never used / free
 		bool everUsed = false;     // first use skips Reset (see below)
+		bool recording = false;    // reserved by one CPU producer
 		ID3D12Resource *unfencedTexture = nullptr;
 		ID3D12Resource *unfencedUpload = nullptr;
 
@@ -116,11 +117,15 @@ public:
 		}
 	};
 	inline static SRWLOCK s_uploadLock = SRWLOCK_INIT;
+	inline static CONDITION_VARIABLE s_uploadRecordingChanged = CONDITION_VARIABLE_INIT;
 	inline static ID3D12CommandQueue *s_uploadQueue = nullptr;
 	inline static IUnknown *s_uploadDevice = nullptr;
 	inline static UploadChannelSlot s_uploadSlots[kUploadChannelSlots];
 	inline static ID3D12Fence *s_uploadFence = nullptr;
 	inline static UINT64 s_uploadFenceValue = 0;
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	inline static unsigned s_auditPeakUploadRecordings = 0;
+#endif
 	// Pending-upload publication for the game-queue wait (read by the
 	// ExecuteCommandLists wrapper on the game thread under s_uploadLock).
 	inline static UINT64 s_uploadPendingFenceValue = 0;
@@ -270,6 +275,14 @@ public:
 		return true;
 	}
 
+	static void ReleaseUnsubmittedUploadSlot(UploadChannelSlot &slot)
+	{
+		AcquireSRWLockExclusive(&s_uploadLock);
+		slot.recording = false;
+		WakeAllConditionVariable(&s_uploadRecordingChanged);
+		ReleaseSRWLockExclusive(&s_uploadLock);
+	}
+
 	static bool ExecuteTextureUpload(
 		ID3D12Device *device,
 		ID3D12Resource *texture,
@@ -315,6 +328,7 @@ public:
 		UINT slotIndex = UINT_MAX;
 		for (;;) {
 			UINT64 oldestValue = UINT64_MAX;
+			bool hasRecording = false;
 			const UINT64 completedValue = s_uploadFence->GetCompletedValue();
 			if (completedValue == UINT64_MAX) {
 				for (auto &slot : s_uploadSlots)
@@ -324,6 +338,10 @@ public:
 			}
 			for (UINT i = 0; i < kUploadChannelSlots; ++i) {
 				UploadChannelSlot &slot = s_uploadSlots[i];
+				if (slot.recording) {
+					hasRecording = true;
+					continue;
+				}
 				if (slot.unfencedUpload) {
 					if (completedValue < slot.busyUntilFence) {
 						// A later successful signal also covers this submission.
@@ -344,6 +362,13 @@ public:
 				break;
 
 			if (oldestValue == UINT64_MAX) {
+				if (hasRecording) {
+					if (!SleepConditionVariableSRW(&s_uploadRecordingChanged, &s_uploadLock, 5000, 0)) {
+						ReleaseSRWLockExclusive(&s_uploadLock);
+						return false;
+					}
+					continue;
+				}
 				// All slots lost their signals. Re-establish completion on this
 				// queue only; failed texture uploads are never advertised to consumers.
 				oldestValue = ++s_uploadFenceValue;
@@ -370,22 +395,23 @@ public:
 		}
 
 		UploadChannelSlot &slot = s_uploadSlots[slotIndex];
+		slot.recording = true;
+#ifdef PROJECTBUNNY_DX12_AUDIT
+		const auto recordingCount = std::count_if(std::begin(s_uploadSlots), std::end(s_uploadSlots),
+			[](const UploadChannelSlot &entry) { return entry.recording; });
+		s_auditPeakUploadRecordings = (std::max)(s_auditPeakUploadRecordings, static_cast<unsigned>(recordingCount));
+#endif
+		const bool reused = slot.everUsed;
+		slot.everUsed = true;
 		DX12_LOG("DX12TextureUpload",
 			"stage=slot_selected,slot=%u,everUsed=%d,completed=%llu,tid=%lu",
-			slotIndex, slot.everUsed ? 1 : 0,
+			slotIndex, reused ? 1 : 0,
 			static_cast<unsigned long long>(s_uploadFence->GetCompletedValue()),
 			GetCurrentThreadId());
-		// Fence allocation, ExecuteCommandLists and Signal stay in ONE
-		// critical section: the fence is a queue timeline, so the signal
-		// order must match the allocation order. A previous revision
-		// allocated the value under the lock but submitted outside it, which
-		// let two concurrent loaders signal out of order (5 after 6) - the
-		// game queue's GPU-side Wait on value 6 then never completed and the
-		// render thread went silent forever. The lock is safe to hold here
-		// because DX12UploadChannelWaitOnQueue exempts the upload queue
-		// itself before touching s_uploadLock.
-		const UINT64 fenceValue = ++s_uploadFenceValue;
-		if (slot.everUsed) {
+		// The reserved slot owns an independent allocator and list. Game
+		// submits and other upload producers may proceed while it is recorded.
+		ReleaseSRWLockExclusive(&s_uploadLock);
+		if (reused) {
 			// Reuse: the previous list is closed and the fence check above
 			// guarantees the GPU finished with it, so Reset is legal here.
 			const HRESULT allocatorResetHr = slot.allocator->Reset();
@@ -394,15 +420,9 @@ public:
 				DX12_LOG_FLUSH("DX12TextureUpload",
 					"stage=reset_failed,slot=%u,allocatorHr=0x%lx,listHr=0x%lx",
 					slotIndex, allocatorResetHr, listResetHr);
-				ReleaseSRWLockExclusive(&s_uploadLock);
+				ReleaseUnsubmittedUploadSlot(slot);
 				return false;
 			}
-		} else {
-			// First use: a freshly created command list is already in the
-			// recording state and its allocator must NOT be reset while the
-			// list is recording (Reset returns E_FAIL on strict drivers).
-			// Record directly into the initial recording state.
-			slot.everUsed = true;
 		}
 		for (UINT index = 0; index < subresourceCount; ++index) {
 			D3D12_TEXTURE_COPY_LOCATION dst = {};
@@ -427,9 +447,13 @@ public:
 			DX12_LOG_FLUSH("DX12TextureUpload",
 				"stage=close_failed,slot=%u,hr=0x%lx",
 				slotIndex, closeHr);
-			ReleaseSRWLockExclusive(&s_uploadLock);
+			ReleaseUnsubmittedUploadSlot(slot);
 			return false;
 		}
+		// Assign the fence at submission, so independently recorded lists
+		// always signal in the same order as their queue packets.
+		AcquireSRWLockExclusive(&s_uploadLock);
+		const UINT64 fenceValue = ++s_uploadFenceValue;
 		DX12_LOG("DX12TextureUpload",
 			"stage=list_closed,slot=%u,fence=%llu,tid=%lu",
 			slotIndex, static_cast<unsigned long long>(fenceValue),
@@ -451,6 +475,8 @@ public:
 		DX12InternalReplayState::Leave();
 		t_uploadSubmitInLock = false;
 		const bool submitted = FinishUploadLocked(slot, texture, upload, fenceValue, signalHr);
+		slot.recording = false;
+		WakeAllConditionVariable(&s_uploadRecordingChanged);
 		ReleaseSRWLockExclusive(&s_uploadLock);
 		if (!submitted)
 			DX12_LOG_FLUSH("DX12TextureUpload", "stage=signal_failed,hr=0x%lx", signalHr);

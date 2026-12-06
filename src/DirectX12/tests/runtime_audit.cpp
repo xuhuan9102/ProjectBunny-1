@@ -2265,6 +2265,103 @@ void TestUploadFailure(ID3D12Device *device)
 	Upload::s_uploadHasPending.store(false);
 }
 
+void TestParallelTextureUpload(ID3D12Device *device, unsigned workers)
+{
+	using Upload = DX12DdsTextureLoadUtils;
+	constexpr UINT textures = 24, layers = 16, extent = 16;
+	D3D12_RESOURCE_DESC desc{};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = desc.Height = extent;
+	desc.DepthOrArraySize = layers;
+	desc.MipLevels = desc.SampleDesc.Count = 1;
+	desc.Format = DXGI_FORMAT_R32_UINT;
+	std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts(layers);
+	UINT64 bytes = 0;
+	device->GetCopyableFootprints(&desc, 0, layers, 0, layouts.data(), nullptr, nullptr, &bytes);
+	const UINT64 stride = (bytes + 511) & ~UINT64{511};
+	const auto upload = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, stride * textures);
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, stride * textures);
+	std::array<ComPtr<ID3D12Resource>, textures> outputs;
+	D3D12_HEAP_PROPERTIES heap{};
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	void *data = nullptr;
+	const D3D12_RANGE noRead{};
+	Check(upload->Map(0, &noRead, &data));
+	auto *mapped = static_cast<unsigned char *>(data);
+	for (UINT t = 0; t < textures; ++t) {
+		Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&outputs[t])));
+		for (UINT layer = 0; layer < layers; ++layer) {
+			const auto &layout = layouts[layer];
+			for (UINT y = 0; y < extent; ++y) {
+				auto *line = reinterpret_cast<UINT *>(mapped + t * stride + layout.Offset + y * layout.Footprint.RowPitch);
+				std::fill_n(line, extent, 1 + t * layers + layer);
+			}
+		}
+	}
+	upload->Unmap(0, nullptr);
+
+	std::atomic_bool success{true};
+	std::barrier start(static_cast<std::ptrdiff_t>(workers + 1));
+	std::vector<std::jthread> producers;
+	Upload::s_auditPeakUploadRecordings = 0;
+	for (unsigned worker = 0; worker < workers; ++worker) {
+		producers.emplace_back([&, worker] {
+			auto source = layouts;
+			start.arrive_and_wait();
+			for (UINT t = worker; t < textures; t += workers) {
+				for (UINT i = 0; i < layers; ++i)
+					source[i].Offset = layouts[i].Offset + t * stride;
+				if (!Upload::ExecuteTextureUpload(device, outputs[t].Get(), upload.Get(), layers, source))
+					success.store(false);
+			}
+		});
+	}
+	const auto begin = std::chrono::steady_clock::now();
+	start.arrive_and_wait();
+	producers.clear();
+	const auto recordMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+	Require(success.load(), "texture uploads submit successfully from every producer");
+
+	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	for (UINT t = 0; t < textures; ++t) {
+		D3D12_RESOURCE_BARRIER barrier{};
+		barrier.Transition = {outputs[t].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+			DX12ModTextureReadState, D3D12_RESOURCE_STATE_COPY_SOURCE};
+		copy.list->ResourceBarrier(1, &barrier);
+		for (UINT layer = 0; layer < layers; ++layer) {
+			D3D12_TEXTURE_COPY_LOCATION source{outputs[t].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+			source.SubresourceIndex = layer;
+			D3D12_TEXTURE_COPY_LOCATION dest{readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+			dest.PlacedFootprint = layouts[layer];
+			dest.PlacedFootprint.Offset += t * stride;
+			copy.list->CopyTextureRegion(&dest, 0, 0, 0, &source, nullptr);
+		}
+	}
+	Check(copy.list->Close());
+	const auto consumer = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	DX12UploadChannelWaitOnQueue(consumer.Get());
+	copy.Submit(consumer.Get());
+	Drain(device, consumer.Get());
+	const D3D12_RANGE read{0, SIZE_T(stride * textures)};
+	Check(readback->Map(0, &read, &data));
+	const auto *pixels = static_cast<const unsigned char *>(data);
+	for (UINT t = 0; t < textures; ++t) {
+		for (UINT layer = 0; layer < layers; ++layer) {
+			const auto &layout = layouts[layer];
+			for (UINT y = 0; y < extent; ++y) {
+				const auto *line = reinterpret_cast<const UINT *>(pixels + t * stride + layout.Offset +
+					y * layout.Footprint.RowPitch);
+				Require(std::all_of(line, line + extent, [=](UINT value) { return value == 1 + t * layers + layer; }),
+					"consumer waits for every independently recorded upload");
+			}
+		}
+	}
+	readback->Unmap(0, &noRead);
+	printf("%u upload workers, peak %u recording slots, %.3f ms record and submit, %u layers verified\n",
+		workers, Upload::s_auditPeakUploadRecordings, recordMs, textures * layers);
+}
+
 void TestBarrierGroups(ID3D12Device *device)
 {
 	auto raw = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);
@@ -11341,6 +11438,7 @@ int main(int argc, char **argv)
 		const bool hardwareSkin = argc == 3 && !strcmp(argv[1], "--recorded-skin-fixture-hardware");
 		const bool hardwareGpuPalette = argc == 2 && !strcmp(argv[1], "--gpu-native-palette-uploads-hardware");
 		const bool hardwareTypedIb = argc == 2 && !strcmp(argv[1], "--gpu-index-gate-typed-hardware");
+		const bool hardwareParallelUpload = argc == 2 && !strcmp(argv[1], "--parallel-texture-upload-hardware");
 		if (textureCopies && argc == 3 && !strcmp(argv[2], "--hardware")) {
 			DXGI_ADAPTER_DESC1 desc{};
 			for (UINT index = 0; ; ++index) {
@@ -11350,7 +11448,8 @@ int main(int argc, char **argv)
 					break;
 			}
 			printf("Texture copy adapter: %ls\n", desc.Description);
-		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareDescriptors || barrierProfile) {
+		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareParallelUpload ||
+			hardwareDescriptors || barrierProfile) {
 			ComPtr<IDXGIFactory6> adapterFactory;
 			Check(factory.As(&adapterFactory));
 			Check(adapterFactory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)));
@@ -11365,6 +11464,11 @@ int main(int argc, char **argv)
 		Check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
 		if (textureCopies) {
 			TestNamedTextureCopies(device.Get());
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (hardwareParallelUpload || (argc == 2 && !strcmp(argv[1], "--parallel-texture-upload"))) {
+			for (const unsigned workers : {1u, 2u, 4u, 4u, 2u, 1u})
+				TestParallelTextureUpload(device.Get(), workers);
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (barrierProfile || (argc == 2 && !strcmp(argv[1], "--legacy-barrier-resources"))) {
