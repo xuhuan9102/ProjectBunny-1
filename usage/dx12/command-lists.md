@@ -211,6 +211,8 @@ store = $pixel, ps-cb0, 0
 
 在绘制或计算命令列表中，`clear` 可以清除整个命名的 `RWStructuredBuffer`，或使用 1、2、4 个 32 位分量的 `RWBuffer`（`FLOAT`、`UINT`、`SINT`）。支持 `compute_scope=recording` 和解析到这些缓冲区的资源别名。后续派发可以立即读取结果。若用 `clear` 写入 `dispatchindirect` 的参数缓冲区，每条间接派发都会读到上一次清除所写的线程组数。
 
+`compute_memoize_predicate = 1` 用于只读取显式缓冲区 SRV、完整写入一个四字 `R32_UINT` 录制缓冲的确定性计算着色器。相同命令列表内，派发规格和输入视图的内容版本相同，可以复用先前的门控结果。普通游戏绑定、未知版本的借用缓冲和间接派发继续执行原派发路径。不同的门控规则可给各自的结果命名，以免一次写入覆盖另一规则的缓存。
+
 ```ini
 [CommandListPrepare]
 clear = ResourceFloatPairs 0.5 1

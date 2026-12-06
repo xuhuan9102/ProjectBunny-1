@@ -367,6 +367,70 @@ void TestGpuIndexGate(ID3D12Device *device, bool typed = false)
 	MigotoCommandVmUtils::SetGlobal(L"$accept", 1);
 	MigotoCommandVmUtils::SetGlobal(L"$selected", -1);
 	independent(alternatePso.Get(), 4, 0);
+	if (typed) {
+		const auto memoShader = compile("Buffer<uint> input:register(t0); RWBuffer<uint> output:register(u0);"
+			"[numthreads(1,1,1)] void main(){output[0]=(input[0]==0);output[1]=0;output[2]=0;output[3]=0;}", "cs_5_0");
+		{
+			std::ofstream shader(dir / L"memo.cso", std::ios::binary);
+			shader.write(static_cast<const char *>(memoShader->GetBufferPointer()), memoShader->GetBufferSize());
+			std::ofstream config(ini);
+			config << "[ResourceMemoGate]\ntype=RWBuffer\nformat=R32_UINT\narray=4\n"
+				"compute_scope=recording\ncompute_full_write=1\n"
+				"[ResourceMemoInput]\ntype=Buffer\nformat=R32_UINT\n"
+				"[CustomShaderMemoGate]\ncs=memo.cso\ncompute_memoize_predicate=1\n"
+				"cs-t0=ResourceMemoInput\ncs-u0=ResourceMemoGate\ndispatch=1,1,1\n";
+		}
+		Require(DX12ModRuntimeReload(DX12ModLoadReason::UserReload, ini.c_str()), "load a memoized predicate shader");
+		const auto spec = std::ranges::find_if(gCustomShaderElements, [](const auto &entry) {
+			return !_wcsicmp(entry.first.c_str(), L"CustomShaderMemoGate");
+		});
+		Require(spec != gCustomShaderElements.end() && spec->second.memoizeComputePredicate,
+			"the INI explicitly opts in to predicate reuse");
+		List recording(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		recording.list->SetPipelineState(pso.Get());
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(recording.list.Get()));
+		const DX12DispatchSlotMap slots{
+			{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0}, DX12ComputeResourceRef::Capture(L"ResourceMemoInput")},
+			{{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0}, DX12ComputeResourceRef::Capture(L"ResourceMemoGate")}};
+		auto *nativeWords = DX12WrapperRuntimeUtils::UnwrapResource(words.Get());
+		const auto invoke = [&](UINT64 offset, bool immutable, UINT64 expectedWrite) {
+			DX12CustomComputeSession session;
+			session.snapshots[L"resourcememoinput"] = {nativeWords, 4, 4, DXGI_FORMAT_R32_UINT, offset, immutable,
+				D3D12_RESOURCE_STATE_GENERIC_READ};
+			Require(DX12RunCustomCompute(device, native, spec->second, slots, {1, 1, 1}, session, nullptr),
+				"record the named predicate or reuse its previous result");
+			const auto *written = DX12FindWrittenComputeBuffer(&session, L"ResourceMemoGate");
+			Require(written && written->writeRevision == expectedWrite, "predicate reuse respects input and output revisions");
+			return DX12CaptureGpuDrawGate(native, session, L"ResourceMemoGate");
+		};
+		const auto first = invoke(0, true, 1);
+		const auto repeated = invoke(0, true, 1);
+		const auto changed = invoke(20, true, 2);
+		const auto mutableView = invoke(20, false, 3);
+		Require(first.buffer && repeated.buffer == first.buffer && repeated.offset == first.offset &&
+			changed.buffer && (changed.buffer != first.buffer || changed.offset != first.offset) && mutableView.buffer,
+			"identical inputs share predication bytes while later writes leave old draws intact");
+		for (const auto *gate : {&first, &changed}) {
+			auto *source = DX12WrapperRuntimeUtils::UnwrapResource(gate->buffer.Get());
+			D3D12_RESOURCE_BARRIER barrier{};
+			barrier.Transition = {source, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COPY_SOURCE};
+			native->ResourceBarrier(1, &barrier);
+			native->CopyBufferRegion(results.Get(), gate == &first ? 0 : 4, source, gate->offset, 4);
+			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+			native->ResourceBarrier(1, &barrier);
+		}
+		Check(recording.list->Close());
+		recording.Submit(queue.Get());
+		Drain(device, queue.Get());
+		void *data = nullptr;
+		const D3D12_RANGE read{0, 8}, noWrite{};
+		Check(results->Map(0, &read, &data));
+		const auto *predicates = static_cast<const UINT *>(data);
+		Require(predicates[0] == 1 && predicates[1] == 0, "cached and changed predicates return the intended GPU result");
+		results->Unmap(0, &noWrite);
+		std::filesystem::remove(dir / L"memo.cso");
+	}
 	std::filesystem::remove(ini);
 	std::filesystem::remove(dir / L"batch.cso");
 	std::filesystem::remove(dir / L"gate.cso");

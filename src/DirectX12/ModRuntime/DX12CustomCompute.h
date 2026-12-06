@@ -60,11 +60,31 @@ struct DX12ComputeBufferSnapshot
 	Microsoft::WRL::ComPtr<IUnknown> gpuSlot;
 	UINT structureStride = 0;
 	bool ownsCopy = false;
+	bool privateIndexSample = false;
 };
 
 // An empty snapshot represents a null source. nullopt marks a non-usable binding.
 std::optional<DX12ComputeBufferSnapshot> DX12CaptureGameIaBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, UINT64 generation, const Bunny::CommandListAction &action);
+
+struct DX12RecordedPredicate
+{
+	struct Input
+	{
+		ID3D12Resource *resource = nullptr;
+		UINT64 firstElement = 0;
+		UINT64 writeRevision = 0;
+		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+		UINT stride = 0;
+		UINT elements = 0;
+		bool operator==(const Input &) const = default;
+	};
+
+	const ID3D12PipelineState *pipeline = nullptr;
+	std::array<UINT, 3> groups{};
+	std::array<Input, 4> inputs{};
+	UINT64 outputRevision = 0;
+};
 
 struct DX12RecordingComputeBuffer
 {
@@ -72,6 +92,18 @@ struct DX12RecordingComputeBuffer
 	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
 	bool unconditionalWrite = false;
 	bool publishToLaterDraws = false;
+	bool fullWrite = false;
+	UINT64 writeRevision = 0;
+	std::unique_ptr<DX12RecordedPredicate> predicate;
+	Microsoft::WRL::ComPtr<ID3D12Resource> capturedPredicate;
+	UINT64 capturedPredicateOffset = 0;
+
+	void MarkWrite(bool unconditional)
+	{
+		unconditionalWrite = unconditional;
+		++writeRevision;
+		capturedPredicate.Reset();
+	}
 };
 
 struct DX12RecordingComputeTexture;

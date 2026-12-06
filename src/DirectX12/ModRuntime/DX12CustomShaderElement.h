@@ -145,6 +145,7 @@ public:
 	std::optional<bool> alphaToCoverage;
 	bool callerGraphics = false;
 	bool localComputeIniParams = false;
+	bool memoizeComputePredicate = false;
 	UINT residentComputeIniParams = 0;
 	int iniParamsRegister = migoto::DefaultIniParamsRegister;
 	unsigned blendFactorMask = 0;
@@ -445,6 +446,14 @@ private:
 		}
 		if (k == L"compute_native_inputs" || k == L"compute_recording_context" || k == L"compute_shared_uavs")
 			return !out->stateLines.back().second.empty();
+		if (k == L"compute_memoize_predicate") {
+			const auto enabled = MigotoCommandVmUtils::ReadStaticIniBoolean(
+				MigotoIniCommandListUtils::ToLower(out->stateLines.back().second), out->iniNamespace);
+			if (!enabled)
+				return false;
+			out->memoizeComputePredicate = *enabled;
+			return true;
+		}
 		if (k.starts_with(L"blend_factor[") && k.size() == 15 && k[14] == L']' &&
 			k[13] >= L'0' && k[13] <= L'3') {
 			const auto &text = out->stateLines.back().second;
