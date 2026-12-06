@@ -6,6 +6,7 @@
 #include "DX12Runtime.h"
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
+#include "DX12ResourceGenerationLookup.h"
 #include <algorithm>
 #include <chrono>
 #include <unordered_set>
@@ -50,11 +51,10 @@ static UINT64 gDescriptorEpoch = 0;
 static UINT64 gDescriptorHistorySession = 0;
 static UINT64 gDescriptorHistoryFirstEpoch = 0;
 
-UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension)
+static UINT64 TrackedResourceGenerationLocked(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension)
 {
 	dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 	UINT64 generation = 0;
-	AcquireSRWLockShared(&gResourceLock);
 	const auto found = gResourceByPtr.find(resource);
 	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
 		const auto &record = gResources[found->second];
@@ -63,8 +63,25 @@ UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DI
 			generation = record.identityGeneration;
 		}
 	}
+	return generation;
+}
+
+UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension)
+{
+	AcquireSRWLockShared(&gResourceLock);
+	const UINT64 generation = TrackedResourceGenerationLocked(resource, dimension);
 	ReleaseSRWLockShared(&gResourceLock);
 	return generation;
+}
+
+void DX12LookupResourceGenerations(std::span<DX12ResourceGenerationQuery> queries)
+{
+	if (queries.empty())
+		return;
+	AcquireSRWLockShared(&gResourceLock);
+	for (auto &query : queries)
+		query.generation = TrackedResourceGenerationLocked(query.resource, query.dimension);
+	ReleaseSRWLockShared(&gResourceLock);
 }
 
 UINT64 DX12TrackedBufferGeneration(ID3D12Resource *resource)

@@ -36,6 +36,44 @@ static void TestLegacyBarrierResourceIdentity(ID3D12Device *device)
 			"unwrap legacy transitions, aliasing and UAV barriers in order without mutating the input");
 	}
 	DX12RecordingVariants::Set(previous);
+
+	ComPtr<ID3D12Device> wrappedDevice = device;
+	void *deviceResult = wrappedDevice.Detach();
+	Require(DX12Wrapper::WrapD3D12DeviceResult(__uuidof(ID3D12Device), &deviceResult), "wrap the observer test device");
+	wrappedDevice.Attach(static_cast<ID3D12Device *>(deviceResult));
+	const auto first = Buffer(wrappedDevice.Get(), D3D12_HEAP_TYPE_DEFAULT);
+	const auto second = Buffer(wrappedDevice.Get(), D3D12_HEAP_TYPE_DEFAULT);
+	auto *firstNative = DX12WrapperRuntimeUtils::UnwrapResource(first.Get());
+	auto *secondNative = DX12WrapperRuntimeUtils::UnwrapResource(second.Get());
+	const auto firstGeneration = DX12TrackedBufferGeneration(firstNative);
+	const auto secondGeneration = DX12TrackedBufferGeneration(secondNative);
+	Require(firstGeneration && secondGeneration && firstGeneration != secondGeneration,
+		"track both allocations before batching their transitions");
+	DX12SimulateContext state;
+	constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	std::array<D3D12_RESOURCE_BARRIER, 33> observed{};
+	observed[0].Transition = {firstNative, 0, D3D12_RESOURCE_STATE_COPY_DEST, read};
+	observed[1].Transition = {secondNative, 0, D3D12_RESOURCE_STATE_COPY_DEST, read};
+	observed[2].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+	observed[3] = observed[1];
+	DX12RecordingVariants::Set(0);
+	const auto coverage = DX12HotPathState::HookWorkFlags.fetch_or(DX12HotPathState::FLAG_CUSTOM_COMPUTE);
+	DX12CommandListRuntime::ObserveComputeResourceBarriers(&state, 4, observed.data());
+	const bool aliasOrdered = !state.computeBufferStates.contains(firstNative) &&
+		state.computeBufferStates.contains(secondNative);
+	observed = {};
+	observed[0].Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+	observed[0].Transition = {secondNative, 0, read, D3D12_RESOURCE_STATE_COPY_DEST};
+	observed[32].Flags = D3D12_RESOURCE_BARRIER_FLAG_END_ONLY;
+	observed[32].Transition = {firstNative, 0, D3D12_RESOURCE_STATE_COPY_DEST, read};
+	DX12CommandListRuntime::ObserveComputeResourceBarriers(&state, static_cast<UINT>(observed.size()), observed.data());
+	DX12HotPathState::HookWorkFlags.store(coverage);
+	DX12RecordingVariants::Set(previous);
+	Require(aliasOrdered, "alias invalidation keeps its place within a batched transition lookup");
+	const auto completed = state.computeBufferStates.find(firstNative);
+	Require(!state.computeBufferStates.contains(secondNative) && completed != state.computeBufferStates.end() &&
+		completed->second.resourceGeneration == firstGeneration && completed->second.state == read,
+		"split barriers preserve allocation identity and ordering across lookup batches");
 }
 
 static void ProfileLegacyBarrierRecording(ID3D12Device *device)
