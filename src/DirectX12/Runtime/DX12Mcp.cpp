@@ -178,7 +178,7 @@ std::string Key(std::string_view key, std::string_view phase, unsigned trigger, 
 			return Error("A frame or shader capture is already active.");
 		DX12RequestShaderDump();
 	} else {
-		DX12UiActions::Apply(action);
+		DX12UiActions::Apply(action, swapChain);
 	}
 	DX12HotPathState::Update();
 	DX12CommandListRuntime::BumpTrackingGeneration();

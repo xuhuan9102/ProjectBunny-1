@@ -14,6 +14,7 @@
 #include "DX12CustomShaderCompile.h"
 #include "DX12DirectDrawSrv.h"
 #include "DX12UploadPageAllocator.h"
+#include "DX12ResidentParameters.h"
 #include "Resources/Dump/DX12PsoInputLayoutUtils.h"
 #include <compare>
 #include <shared_mutex>
@@ -121,6 +122,7 @@ struct ComputeProgram
 	ComPtr<ID3D12PipelineState> pipeline;
 	std::vector<ComputeBinding> bindings;
 	std::vector<DX12ComputeSamplerSlot> samplers;
+	std::unique_ptr<DX12ResidentParameters> residentParameters;
 	bool directNativeTables = false;
 	bool hasNativeBindings = false;
 	bool hasNativeVertexBindings = false;
@@ -133,6 +135,7 @@ struct ComputeParameterBuffer
 {
 	ComPtr<ID3D12Resource> resource;
 	UINT64 firstElement = 0;
+	UINT elements = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
 };
 
 std::mutex programLock;
@@ -352,6 +355,14 @@ std::shared_ptr<const ComputeProgram> LoadProgram(ID3D12Device *device,
 		return {};
 	if (!nativeInputs->empty() || !sharedUavs->empty() || (recordingContextSlot && !program->hasRecordingContext))
 		return {};
+	if (spec.residentComputeIniParams) {
+		const auto parameter = std::find_if(program->bindings.begin(), program->bindings.end(),
+			[](const ComputeBinding &binding) { return binding.parameters; });
+		if (parameter == program->bindings.end() || parameter->dimension != D3D_SRV_DIMENSION_BUFFER ||
+			parameter->nativeTable)
+			return {};
+		program->residentParameters = std::make_unique<DX12ResidentParameters>();
+	}
 	std::array<D3D12_ROOT_PARAMETER, 2> tables{};
 	UINT tableCount = 0;
 	for (const auto *layout : {&ranges, &samplerRanges}) {
@@ -3269,6 +3280,20 @@ static bool RunComputeWithNativeTables(ID3D12Device *device, ID3D12GraphicsComma
 	return true;
 }
 
+void DX12PrepareResidentComputePrograms(ID3D12Device *device, const DX12CustomShaderElementMap &elements,
+	UINT64 generation, std::vector<std::wstring> &warnings)
+{
+	std::array<float, Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count * 4> initial{};
+	for (const auto &[section, spec] : elements) {
+		if (!spec.residentComputeIniParams)
+			continue;
+		const auto program = ProgramFor(device, spec, generation);
+		if (!program || !program->residentParameters || !program->residentParameters->Capture(device,
+			{initial.data(), size_t(spec.residentComputeIniParams) * 4}))
+			warnings.push_back(L"DX12 compute variable table preload failed: " + section);
+	}
+}
+
 bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
 	const Bunny::DX12CustomShaderElementSpec &spec, const DX12DispatchSlotMap &resources,
 	const std::array<UINT, 3> &groups, DX12CustomComputeSession &session, const float *localIniParams, UINT64 generation,
@@ -3419,7 +3444,19 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	SavedComputeBindings saved(*state);
 	DX12InternalReplayScope internalReplay;
 	ComputeParameterBuffer parameterBuffer;
-	if (parameterDimension != D3D_SRV_DIMENSION_UNKNOWN &&
+	if (program->residentParameters) {
+		if (!localIniParams)
+			return false;
+		const auto floats = size_t(spec.residentComputeIniParams) * 4;
+		const auto page = program->residentParameters->Capture(device, {localIniParams, floats});
+		if (!page)
+			return false;
+		Retain(list, session, page.Get());
+		if (!state->recordingPipelines)
+			page->Pin();
+		parameterBuffer.resource = page->Resource();
+		parameterBuffer.elements = spec.residentComputeIniParams;
+	} else if (parameterDimension != D3D_SRV_DIMENSION_UNKNOWN &&
 		!PrepareParameters(device, list, session, localIniParams,
 			parameterDimension == D3D_SRV_DIMENSION_BUFFER ? &parameterBuffer : nullptr))
 		return false;
@@ -3470,7 +3507,7 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 				view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
 				view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 				view.Buffer.FirstElement = parameterBuffer.firstElement;
-				view.Buffer.NumElements = Bunny::DX12CustomShaderRegisters::kIniParamsFloat4Count;
+				view.Buffer.NumElements = parameterBuffer.elements;
 				device->CreateShaderResourceView(parameterBuffer.resource.Get(), &view, cpu);
 			} else {
 				device->CreateShaderResourceView(session.parameters.Get(), nullptr, cpu);

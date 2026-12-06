@@ -1356,6 +1356,10 @@ inline std::unordered_map<ID3D12PipelineState*, DX12StoredPso> gPsoRecords;
 
 
 void ReleaseLoadedResourcesLocked();
+DX12LoadedResourceMap DX12PrepareModResources(ID3D12Device *device, const Bunny::ResourceMap &resources,
+	const std::wstring &baseDir, std::vector<std::wstring> &warnings);
+void DX12PrepareResidentComputePrograms(ID3D12Device *device, const DX12CustomShaderElementMap &elements,
+	UINT64 generation, std::vector<std::wstring> &warnings);
 
 bool ResourceConfigLooksLikeBuffer(const Bunny::ResourceConfig &config);
 bool SupportsModBufferView(ID3D12Device *device, DXGI_FORMAT format, bool writable);
@@ -1625,7 +1629,6 @@ void SetBasePaths(const wchar_t *configPath);
 void DX12ModScheduleInitialLoad(const wchar_t *configPath);
 
 
-void DX12ModMaybeRunDeferredInitialLoad();
 
 
 void ReleaseStoredPso(DX12StoredPso *record);

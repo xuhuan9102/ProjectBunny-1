@@ -458,7 +458,7 @@ void DX12ModScheduleInitialLoad(const wchar_t *configPath)
 }
 
 
-void DX12ModMaybeRunDeferredInitialLoad()
+void DX12ModMaybeRunDeferredInitialLoad(IDXGISwapChain *swapChain)
 {
 	if (InterlockedCompareExchange(&gDeferredInitialModLoadState, 2, 1) != 1)
 		return;
@@ -487,7 +487,10 @@ void DX12ModMaybeRunDeferredInitialLoad()
 		configPath.c_str(), present, elapsedMs);
 
 	DX12OverlayStatusState::SetStatus(L"DX12 startup reload running");
-	const bool ok = DX12ModRuntimeReload(DX12ModLoadReason::Initial);
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	if (swapChain)
+		swapChain->GetDevice(IID_PPV_ARGS(&device));
+	const bool ok = DX12ModRuntimeReload(DX12ModLoadReason::Initial, nullptr, device.Get());
 	if (ok)
 		DX12ModRefreshRuntimeStateAfterReload();
 
@@ -1757,13 +1760,51 @@ void BindGraphicsShaderBodies(const Bunny::IniDocument &ini, DX12CustomShaderEle
 	}
 }
 
+static std::optional<std::wstring> CompileGpuIndexedDrawRules(const Bunny::ResourceConfig &resource,
+	const Bunny::CommandListMap &commandLists)
+{
+	if (_wcsicmp(resource.type.c_str(), L"Buffer") || _wcsicmp(resource.format.c_str(), L"R32_UINT") ||
+		!resource.filename.empty() || !resource.data.empty() || resource.hasArraySize ||
+		resource.hasByteWidth || resource.hasStride || resource.recordingComputeResource)
+		return {};
+	const auto &list = *resource.gpuIndexedDrawRules;
+	std::wstring data = L"R32_UINT";
+	size_t rows = 0;
+	for (size_t begin = 0;;) {
+		const auto end = list.find(L',', begin);
+		const auto name = Bunny::MigotoCommandListParserText::ResolveCommandListReference(
+			Bunny::IniDocumentText::Trim(list.substr(begin, end == std::wstring::npos ? end : end - begin)),
+			resource.iniNamespace);
+		const auto found = commandLists.find(name);
+		constexpr size_t drawsPerRow = 3;
+		if (found == commandLists.end() || ++rows > 256)
+			return {};
+		const auto &actions = found->second.actions;
+		if (actions.empty() || actions.size() > drawsPerRow)
+			return {};
+		data += L" " + std::to_wstring(actions.size());
+		for (const auto &action : actions) {
+			if (action.kind != Bunny::CommandListActionKind::DrawIndexed || action.key != L"drawindexed" ||
+				action.argCount != 3 || !action.drawExpressions.empty() || !action.args[0] || action.args[2] ||
+				action.args[1] > UINT32_MAX - action.args[0])
+				return {};
+			data += L" " + std::to_wstring(action.args[0]) + L" " + std::to_wstring(action.args[1]);
+		}
+		for (size_t pad = actions.size(); pad < drawsPerRow; ++pad)
+			data += L" 0 0";
+		if (end == std::wstring::npos)
+			return data;
+		begin = end + 1;
+	}
+}
+
 bool DX12ModRuntimeLoad(
 	const wchar_t *configPath,
 	std::wstring *statusMessage,
 	bool *hasWarnings,
 	bool *hasErrors,
 	DX12ModLoadReason reason,
-	migoto::XInputReader controllerReader)
+	migoto::XInputReader controllerReader, ID3D12Device *preloadDevice)
 {
 	DX12CollectRetiredPipelines();
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad)) {
@@ -2224,6 +2265,27 @@ bool DX12ModRuntimeLoad(
 	BuildDx12VlrResourceCandidates(
 		resources, explicitMatchCsResourceSections, &vlrResourceCandidates);
 
+	for (auto it = resources.begin(); it != resources.end();) {
+		auto &resource = it->second;
+		if (!resource.gpuIndexedDrawRules) {
+			++it;
+			continue;
+		}
+		if (auto data = CompileGpuIndexedDrawRules(resource, commandLists)) {
+			resource.data = std::move(*data);
+			++it;
+		} else {
+			iniLoad.warnings.push_back(L"Invalid gpu_indexed_draw_rules in [" + resource.originalSection + L"]");
+			it = resources.erase(it);
+		}
+	}
+	DX12LoadedResourceMap preloaded;
+	bool preloadResources = false;
+	iniLoad.document.GetBool(L"Rendering", L"preload_mod_resources", &preloadResources);
+	if (preloadResources && preloadDevice)
+		preloaded = DX12PrepareModResources(preloadDevice, resources,
+			Bunny::MigotoIniLoaderPath::DirectoryOf(configPath), iniLoad.warnings);
+
 	std::unique_lock computeBindings(gDX12ComputeBindingMutex);
 	DX12ClearDispatchConstantBuffers();
 	DX12ClearInheritedComputePage();
@@ -2250,9 +2312,8 @@ bool DX12ModRuntimeLoad(
 	gKeyBindings.swap(keyBindings);
 	gHasKeyBindings.store(!gKeyBindings.empty(), std::memory_order_release);
 	gCustomShaderElements.swap(customShaderElements);
-	gCustomShaderElementSnapshot.store(
-		std::make_shared<const DX12CustomShaderElementMap>(gCustomShaderElements),
-		std::memory_order_release);
+	const auto publishedElements = std::make_shared<const DX12CustomShaderElementMap>(gCustomShaderElements);
+	gCustomShaderElementSnapshot.store(publishedElements, std::memory_order_release);
 	// Resource aliases are runtime state rebuilt from the new generation.
 	gResourceAliases.Clear();
 	gVlrResourceCandidates.swap(vlrResourceCandidates);
@@ -2316,6 +2377,7 @@ bool DX12ModRuntimeLoad(
 	gPreSkinMatchCsHashes.swap(preSkinMatchCsHashes);
 	gHasPreSkinVlrWithoutMatchCs = hasPreSkinVlrWithoutMatchCs;
 	ReleaseLoadedResourcesLocked();
+	gLoadedResources.swap(preloaded);
 	gShaderOverridePsoMatchCache.clear();
 	gPresentCommandListExecutedPresent = -1;
 	decltype(gPreSkinSrvPositiveCache) discardedSrvViews;
@@ -2396,6 +2458,8 @@ bool DX12ModRuntimeLoad(
 	ReleaseSRWLockExclusive(&gModLock);
 	computeBindings.unlock();
 	discardedSrvViews.clear();
+	if (preloadResources && preloadDevice)
+		DX12PrepareResidentComputePrograms(preloadDevice, *publishedElements, loadedGeneration, iniLoad.warnings);
 	bool mcpEnabled = false;
 	iniLoad.document.GetBool(L"System", L"mcp_enabled", &mcpEnabled);
 	DX12Mcp::Configure(mcpEnabled);
@@ -2466,7 +2530,7 @@ bool DX12ModRuntimeLoad(
 }
 
 
-bool DX12ModRuntimeReload(DX12ModLoadReason reason, const wchar_t *mainConfigPath)
+bool DX12ModRuntimeReload(DX12ModLoadReason reason, const wchar_t *mainConfigPath, ID3D12Device *preloadDevice)
 {
 	const DWORD start = GetTickCount();
 	std::wstring configPath;
@@ -2494,7 +2558,7 @@ bool DX12ModRuntimeReload(DX12ModLoadReason reason, const wchar_t *mainConfigPat
 	std::wstring status;
 	bool hasWarnings = false;
 	bool hasErrors = false;
-	if (!DX12ModRuntimeLoad(configPath.c_str(), &status, &hasWarnings, &hasErrors, reason)) {
+	if (!DX12ModRuntimeLoad(configPath.c_str(), &status, &hasWarnings, &hasErrors, reason, nullptr, preloadDevice)) {
 		DX12OverlayStatusState::SetError(status.c_str());
 		return false;
 	}

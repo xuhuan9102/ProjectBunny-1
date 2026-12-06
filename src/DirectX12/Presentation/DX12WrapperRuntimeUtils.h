@@ -589,7 +589,7 @@ public:
 		const auto frameTiming = DX12DiagProf::FrameEnter();
 		DX12_DIAG_QPC(sliceBegin);
 		// Load even on the skipAll path, before sampling keys under the new input policy.
-		DX12Runtime::PreparePresent();
+		DX12Runtime::PreparePresent(swapChain);
 		DX12PresentCall presentCall;
 		std::optional<DX12FrameInput> input;
 		bool keysProcessed;

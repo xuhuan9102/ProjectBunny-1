@@ -12,10 +12,11 @@ public:
 	inline static volatile LONG ReloadInProgress = 0;
 	inline static std::atomic<int> LastReload{0};
 
-	static bool ReloadConfiguration(DX12ModLoadReason reason, const wchar_t *mainConfigPath)
+	static bool ReloadConfiguration(DX12ModLoadReason reason, const wchar_t *mainConfigPath,
+		ID3D12Device *device)
 	{
 		if (reason != DX12ModLoadReason::UserReload || !mainConfigPath || !*mainConfigPath)
-			return DX12ModRuntimeReload(reason);
+			return DX12ModRuntimeReload(reason, nullptr, device);
 
 		Bunny::IniDocument ini;
 		if (!ini.LoadFromFile(mainConfigPath)) {
@@ -26,7 +27,7 @@ public:
 		if (DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad)) {
 			if (!DX12StageGates::Enabled(DX12StageGates::Gate::ModExecute))
 				DX12ModRefreshRuntimeStateAfterReload();
-			return DX12ModRuntimeReload(reason, mainConfigPath);
+			return DX12ModRuntimeReload(reason, mainConfigPath, device);
 		}
 		DX12SetShaderDumpDirectory(ini, mainConfigPath);
 		DX12OverlayStatusState::SetTemporary(L"DX12 stage gates reloaded.", 3000);
@@ -34,12 +35,15 @@ public:
 	}
 
 	static void CompleteReload(DX12ModLoadReason reason = DX12ModLoadReason::UserReload,
-		const wchar_t *mainConfigPath = nullptr)
+		const wchar_t *mainConfigPath = nullptr, IDXGISwapChain *swapChain = nullptr)
 	{
 		DX12McpMonitor::Emit(DX12McpMonitor::Kind::Phase, "loading_config");
 		const DWORD start = GetTickCount();
 		DX12_LOG("DX12ModRuntimeReload", "\"status\":\"begin_sync\"");
-		const bool ok = ReloadConfiguration(reason, mainConfigPath);
+		Microsoft::WRL::ComPtr<ID3D12Device> device;
+		if (swapChain)
+			swapChain->GetDevice(IID_PPV_ARGS(&device));
+		const bool ok = ReloadConfiguration(reason, mainConfigPath, device.Get());
 		const DWORD elapsed = GetTickCount() - start;
 		DX12_LOG("DX12ModRuntimeReload",
 			"\"status\":\"done_sync\",\"result\":\"%s\",\"elapsedMs\":%lu",
@@ -53,7 +57,7 @@ public:
 	}
 
 	static void RequestModReload(const wchar_t *mainConfigPath,
-		DX12ModLoadReason reason = DX12ModLoadReason::UserReload)
+		DX12ModLoadReason reason = DX12ModLoadReason::UserReload, IDXGISwapChain *swapChain = nullptr)
 	{
 		if (reason == DX12ModLoadReason::WipeUserConfig &&
 			!DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad)) {
@@ -74,6 +78,6 @@ public:
 		DX12OverlayStatusState::SetStatus(L"Reload running");
 		// Keep DX11-style semantics: the reload and resident runtime refresh happen
 		// as one operation instead of waiting for a later Present tick.
-		CompleteReload(reason, mainConfigPath);
+		CompleteReload(reason, mainConfigPath, swapChain);
 	}
 };

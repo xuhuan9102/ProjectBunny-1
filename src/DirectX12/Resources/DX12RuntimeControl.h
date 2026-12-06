@@ -194,10 +194,10 @@ public:
 			CloseHandle(thread);
 	}
 
-	static void PreparePresent()
+	static void PreparePresent(IDXGISwapChain *swapChain)
 	{
 		if (DX12StageGates::Enabled(DX12StageGates::Gate::ModLoad)) {
-			DX12ModMaybeRunDeferredInitialLoad();
+			DX12ModMaybeRunDeferredInitialLoad(swapChain);
 			return;
 		}
 		if (!HuntingHudSetupPending.load(std::memory_order_acquire) ||
@@ -269,7 +269,7 @@ public:
 		return PollKeyboard(DX12HuntingHotkeys::KeyDown, GetTickCount64());
 	}
 
-	static bool Consume()
+	static bool Consume(IDXGISwapChain *swapChain = nullptr)
 	{
 		// Fast path: UI actions are rare (hotkeys / overlay requests only).
 		// The previous code exchanged the shared flag on every present; a
@@ -280,11 +280,11 @@ public:
 		const LONG actions = InterlockedExchange(&PendingActions, 0);
 		if (!actions)
 			return false;
-		Apply(actions);
+		Apply(actions, swapChain);
 		return true;
 	}
 
-	static void Apply(LONG actions)
+	static void Apply(LONG actions, IDXGISwapChain *swapChain = nullptr)
 	{
 		if (HasAction(actions, DX12UiActionBits::InputToggled))
 			DX12OverlayStatusState::SetTemporary(DX12HuntingHotkeys::Instance().InputStatus(), 1500);
@@ -332,9 +332,9 @@ public:
 		if (HasAction(actions, DX12UiActionBits::ShaderDump))
 			DX12RequestShaderDump();
 		if (HasAction(actions, DX12UiActionBits::WipeUserConfig))
-			DX12Input::RequestModReload(DX12Runtime::Config.Path().c_str(), DX12ModLoadReason::WipeUserConfig);
+			DX12Input::RequestModReload(DX12Runtime::Config.Path().c_str(), DX12ModLoadReason::WipeUserConfig, swapChain);
 		else if (HasAction(actions, DX12UiActionBits::ModReload))
-			DX12Input::RequestModReload(DX12Runtime::Config.Path().c_str());
+			DX12Input::RequestModReload(DX12Runtime::Config.Path().c_str(), DX12ModLoadReason::UserReload, swapChain);
 		// Outside the hunting gate on purpose: the profiling HUD works with
 		// hunting off, and it never touches the hot-path gates.
 		if (HasAction(actions, DX12UiActionBits::ProfHudCycle))

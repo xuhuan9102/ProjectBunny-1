@@ -2826,6 +2826,7 @@ public:
 	std::wstring iniNamespace;
 	std::wstring format;
 	std::wstring data;
+	std::optional<std::wstring> gpuIndexedDrawRules;
 	TextureColorSpace colorSpace = TextureColorSpace::Automatic;
 	uint32_t stride = 0;
 	uint32_t arraySize = 0;
@@ -3024,6 +3025,8 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(const IniDocument &i
 				config.format = IniDocumentText::Trim(entry.value);
 			} else if (key == L"data") {
 				config.data = IniDocumentText::Trim(entry.value);
+			} else if (key == L"gpu_indexed_draw_rules" && !pool) {
+				config.gpuIndexedDrawRules = IniDocumentText::Trim(entry.value);
 			} else if (key == L"compute_scope") {
 				const auto scope = IniDocumentText::ToLower(IniDocumentText::Trim(entry.value));
 				config.publishRecordingComputeBuffer = scope == L"command_list";

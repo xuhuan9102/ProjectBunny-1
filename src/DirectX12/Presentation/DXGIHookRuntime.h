@@ -102,7 +102,7 @@ public:
 		DX12McpMonitor::Present(static_cast<unsigned>(DX12RuntimeState::GetPresentCount()));
 		DX12Mcp::ServicePresent(swapChain);
 		const auto input = DX12UiActions::PollKeyboard();
-		const bool hadActions = DX12UiActions::Consume();
+		const bool hadActions = DX12UiActions::Consume(swapChain);
 		DX12_PROF_ADD_US("Present.consume_ui_actions_poll", DX12_DIAG_ELAPSED_US(sliceBegin));
 		if (!hadActions)
 			return input;

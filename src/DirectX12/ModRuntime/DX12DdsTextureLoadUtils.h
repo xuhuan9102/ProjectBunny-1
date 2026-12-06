@@ -481,7 +481,7 @@ public:
 	static bool EnsureTextureSrv(
 		ID3D12Device *device,
 		Bunny::TextureColorSpace colorSpace,
-		DX12LoadedResource *resource)
+		DX12LoadedResource *resource, bool usePublishedConfig = true)
 	{
 		if (!device || !resource)
 			return false;
@@ -500,7 +500,9 @@ public:
 		std::vector<unsigned char> bytes;
 		std::wstring path;
 		DX12MarkStage("tex_read");
-		if (!DX12DdsTextureLoadUtils::LoadTextureBytesForResource(resource->name, resource, &bytes, &path)) {
+		const bool read = usePublishedConfig ? LoadTextureBytesForResource(resource->name, resource, &bytes, &path) :
+			ReadFileBytes((path = resource->path).c_str(), &bytes);
+		if (!read) {
 			DX12_LOG_FLUSH("DX12DrawSrvReplacement",
 				"stage=texture_load_fail,reason=read_failed,resource=%S,path=%S",
 				resource->name.c_str(), path.c_str());

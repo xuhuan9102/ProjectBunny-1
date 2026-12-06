@@ -89,6 +89,31 @@ ID3D12Device *AcquireModDeviceFast(ID3D12GraphicsCommandList *commandList, ID3D1
 	return AcquireModDevice(commandList);
 }
 
+DX12LoadedResourceMap DX12PrepareModResources(ID3D12Device *device, const Bunny::ResourceMap &resources,
+	const std::wstring &baseDir, std::vector<std::wstring> &warnings)
+{
+	DX12LoadedResourceMap ready;
+	for (const auto &[name, config] : resources) {
+		const auto type = Bunny::IniDocumentText::ToLower(config.type);
+		if ((config.filename.empty() && config.data.empty()) || type.starts_with(L"rw") ||
+			config.recordingComputeResource)
+			continue;
+		DX12ResidentResourceBuildResult prepared;
+		if (DX12DdsTextureLoadUtils::ResourceConfigLooksLikeTexture(config)) {
+			prepared.resource.name = name;
+			prepared.resource.path = ResolveResourcePath(config, baseDir, false);
+			prepared.resource.failed = !DX12DdsTextureLoadUtils::EnsureTextureSrv(device, config.colorSpace,
+				&prepared.resource, false);
+		} else {
+			BuildLoadedBufferResource(device, name, config, baseDir, &prepared);
+		}
+		if (prepared.resource.failed)
+			warnings.push_back(L"DX12 resource preload failed: " + config.originalSection);
+		ready.emplace(name, std::move(prepared.resource));
+	}
+	return ready;
+}
+
 
 void BuildLoadedBufferResource(
 	ID3D12Device *device,

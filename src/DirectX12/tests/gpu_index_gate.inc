@@ -55,17 +55,34 @@ void TestGpuIndexGate(ID3D12Device *device, bool typed = false)
 		shaders.hasVS, "register the gate test shader");
 	{
 		std::ofstream config(ini);
-		config << "[Constants]\nglobal $prepare=1\n[ShaderOverrideGpuIndexGate]\nhash=" << std::hex << shaders.vs <<
+		config << "[Rendering]\npreload_mod_resources=1\n"
+			"[ResourceGpuRules]\ntype=Buffer\nformat=R32_UINT\ngpu_indexed_draw_rules=CommandListGpuRules0,CommandListGpuRules1\n"
+			"[CommandListGpuRules0]\ndrawindexed=3,0,0\n[CommandListGpuRules1]\ndrawindexed=3,3,0\ndrawindexed=3,0,0\n"
+			"[Constants]\nglobal $prepare=1\n[ShaderOverrideGpuIndexGate]\nhash=" << std::hex << shaders.vs <<
 			"\nrun=CommandListGate\n[CommandListGate]\nif $prepare\nResourceCaptured=" << sample << "\n"
 			"run=CustomShaderMatch\nendif\ngpu_draw_gate=ResourceGate\nib=ResourceReplacement\ndrawindexed=6,0,0\n"
 			"[ResourceGate]\ntype=RWBuffer\nformat=R32_UINT\narray=4\ncompute_scope=recording\ncompute_full_write=1\n"
 			"[ResourceReplacement]\ntype=Buffer\nformat=R32_UINT\ndata=000000000100000002000000000000000100000002000000\n"
-			"[CustomShaderMatch]\ncs=gate.cso\ncompute_ini_params=local\nlocal $recorded_index=first_index\n"
+			"[CustomShaderMatch]\ncs=gate.cso\ncompute_ini_params=" << (typed ? "resident,2" : "local") <<
+			"\nlocal $recorded_index=first_index\n"
 			"if $recorded_index >= 0\nx1=$recorded_index\nelse\nx1=999\nendif\ny1=index_count\nz1=first_vertex\nw1=instance_count\n"
 			"cs-t0=ResourceCaptured\ncs-u0=ResourceGate\ndispatch=1,1,1\n";
 	}
-	Require(DX12ModRuntimeLoad(ini.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial),
+	Require(DX12ModRuntimeLoad(ini.c_str(), nullptr, nullptr, nullptr, DX12ModLoadReason::Initial, nullptr, wrapped.Get()),
 		"load the real gate command path");
+	{
+		const auto rules = gLoadedResources.find(L"ResourceGpuRules");
+		Require(rules != gLoadedResources.end() && rules->second.resource && rules->second.byteWidth == 56,
+			"F10 publishes the compiled rule buffer before the first draw");
+		const std::array<UINT, 14> expected{1, 3, 0, 0, 0, 0, 0, 2, 3, 3, 3, 0, 0, 0};
+		const D3D12_RANGE reads{0, sizeof(expected)};
+		void *mapped = nullptr;
+		Check(rules->second.resource->Map(0, &reads, &mapped));
+		const bool matches = std::memcmp(mapped, expected.data(), sizeof(expected)) == 0;
+		const D3D12_RANGE noWrites{};
+		rules->second.resource->Unmap(0, &noWrites);
+		Require(matches, "the GPU rule rows preserve the declared draw order and padding");
+	}
 	const auto commandSnapshot = SnapshotCommandExecutionRuntimeShared();
 	Require(commandSnapshot && std::any_of(commandSnapshot->commandListActionPlans.begin(),
 		commandSnapshot->commandListActionPlans.end(), [](const auto &entry) {

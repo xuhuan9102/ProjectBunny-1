@@ -23,9 +23,10 @@ bool DX12ModRuntimeLoad(
 	bool *hasWarnings = nullptr,
 	bool *hasErrors = nullptr,
 	DX12ModLoadReason reason = DX12ModLoadReason::Initial,
-	migoto::XInputReader controllerReader = nullptr);
+	migoto::XInputReader controllerReader = nullptr, ID3D12Device *preloadDevice = nullptr);
 bool DX12ModRuntimeReload(DX12ModLoadReason reason = DX12ModLoadReason::UserReload,
-	const wchar_t *mainConfigPath = nullptr);
+	const wchar_t *mainConfigPath = nullptr, ID3D12Device *preloadDevice = nullptr);
+void DX12ModMaybeRunDeferredInitialLoad(IDXGISwapChain *swapChain);
 // Flushes hotkey/command-list changes to the persist file (d3dx_user.ini) on
 // the way out, mirroring DX11's DestroyDLL() -> SavePersistentSettings(). Safe
 // to call when no mod config was ever loaded or nothing changed; it only reads

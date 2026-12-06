@@ -145,6 +145,7 @@ public:
 	std::optional<bool> alphaToCoverage;
 	bool callerGraphics = false;
 	bool localComputeIniParams = false;
+	UINT residentComputeIniParams = 0;
 	int iniParamsRegister = migoto::DefaultIniParamsRegister;
 	unsigned blendFactorMask = 0;
 	std::array<float, 4> blendFactor{1.f, 1.f, 1.f, 1.f};
@@ -429,7 +430,17 @@ private:
 			return out->callerGraphics;
 		}
 		if (k == L"compute_ini_params") {
-			out->localComputeIniParams = !_wcsicmp(out->stateLines.back().second.c_str(), L"local");
+			const auto setting = Bunny::IniDocumentText::ToLower(out->stateLines.back().second);
+			out->residentComputeIniParams = 0;
+			if (setting.starts_with(L"resident,")) {
+				const auto count = Bunny::IniDocumentText::Trim(setting.substr(9));
+				wchar_t *end = nullptr;
+				const auto vectors = wcstoul(count.c_str(), &end, 10);
+				if (count.empty() || *end || vectors < 1 || vectors > 512)
+					return false;
+				out->residentComputeIniParams = static_cast<UINT>(vectors);
+			}
+			out->localComputeIniParams = setting == L"local" || out->residentComputeIniParams != 0;
 			return out->localComputeIniParams;
 		}
 		if (k == L"compute_native_inputs" || k == L"compute_recording_context" || k == L"compute_shared_uavs")

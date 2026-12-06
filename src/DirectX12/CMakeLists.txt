@@ -174,6 +174,7 @@ add_library(DirectX12 SHARED
     ModRuntime/DX12DdsLayout.cpp
     ModRuntime/DX12DispatchConstantBuffer.h
     ModRuntime/DX12ComputeDescriptorTables.h
+    ModRuntime/DX12ResidentParameters.h
     ModRuntime/DX12PreSkinDescriptorRing.h
     ModRuntime/DX12NullGraphicsSrv.cpp
     ModRuntime/DX12CapturedTexture.cpp
