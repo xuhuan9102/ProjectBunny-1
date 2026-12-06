@@ -3204,6 +3204,73 @@ bool DX12InterpretedTextureActionsPlan::ApplyComputeAction(MigotoCommandVmUtils:
 	return false;
 }
 
+namespace {
+struct DrawSelectionEntry
+{
+	const DX12InterpretedTextureActionsPlan *plan = nullptr;
+	UINT64 generation = 0;
+	std::array<double, DX12InterpretedTextureActionsPlan::MaxDrawVariables> values{};
+	std::vector<size_t> active;
+};
+}
+
+const std::vector<size_t> *DX12InterpretedTextureActionsPlan::SelectDrawActions(
+	const std::vector<Bunny::CommandListAction> &actions, const MigotoCommandVmUtils::State &vm,
+	UINT64 generation) const
+{
+	using Vm = MigotoCommandVmUtils;
+	using Store = Vm::VariableStore;
+	if (drawVariables.empty() || DX12RecordingVariants::Mask() || vm.initializing || !vm.Active() ||
+		std::ranges::any_of(vm.localScopes, [](const auto &scope) { return !scope.empty(); }))
+		return nullptr;
+
+	static thread_local std::array<DrawSelectionEntry, 8> entries;
+	static thread_local size_t nextEntry = 0;
+	auto found = std::ranges::find_if(entries, [&](const auto &entry) {
+		return entry.plan == this && entry.generation == generation;
+	});
+
+	std::array<double, MaxDrawVariables> values;
+	std::array<const std::wstring *, MaxDrawVariables> keys;
+	{
+		std::lock_guard lock(Store::globalsMutex);
+		const auto &globals = Store::current.values;
+		for (size_t i = 0; i < drawVariables.size(); ++i) {
+			const auto &[name, qualified] = drawVariables[i];
+			auto value = qualified.empty() ? globals.end() : globals.find(qualified);
+			keys[i] = &qualified;
+			if (value == globals.end()) {
+				value = globals.find(name);
+				keys[i] = &name;
+			}
+			values[i] = value == globals.end() ? 0.0 : value->second;
+		}
+	}
+	const auto valueBytes = drawVariables.size() * sizeof(double);
+	if (found != entries.end() && std::memcmp(found->values.data(), values.data(), valueBytes) == 0)
+		return &found->active;
+
+	auto &entry = found != entries.end() ? *found : entries[nextEntry++ % entries.size()];
+	Vm::GlobalVariables snapshot;
+	snapshot.values.reserve(drawVariables.size());
+	for (size_t i = 0; i < drawVariables.size(); ++i)
+		snapshot.values.try_emplace(*keys[i], values[i]);
+	Vm::State parser;
+	parser.initializing = &snapshot;
+	entry.active.clear();
+	for (size_t i = 0; i < actions.size(); ++i) {
+		if (conditions[i])
+			conditions[i]->Apply(parser, actions[i].iniNamespace, true);
+		else if (parser.Active())
+			entry.active.push_back(i);
+	}
+	std::memcpy(entry.values.data(), values.data(), valueBytes);
+	entry.plan = this;
+	entry.generation = generation;
+	DX12_PROF_COUNT("Rm.DrawSelectionRebuilt");
+	return &entry.active;
+}
+
 DX12InterpretedTextureActionsPlan BuildDx12InterpretedTextureActionsPlan(
 	const std::vector<Bunny::CommandListAction> &actions, bool computeParameters)
 {
@@ -3290,6 +3357,25 @@ DX12InterpretedTextureActionsPlan BuildDx12InterpretedTextureActionsPlan(
 	}
 	if (!branches.empty())
 		plan.inactiveBranchTargets.clear();
+	if (!computeParameters && !plan.inactiveBranchTargets.empty()) {
+		using Kind = Bunny::CommandListActionKind;
+		for (size_t i = 0; i < actions.size(); ++i) {
+			const auto &action = actions[i];
+			const bool graphicsSrv = action.kind == Kind::SetShaderResource &&
+				(action.target.stage == Bunny::CommandListShaderStage::Pixel ||
+				 action.target.stage == Bunny::CommandListShaderStage::Vertex);
+			const bool fixedDraw = (action.kind == Kind::DrawIndexed || action.kind == Kind::Draw) &&
+				action.drawExpressions.empty();
+			if (graphicsSrv || fixedDraw)
+				continue;
+			if (action.kind != Kind::ControlFlow || !plan.conditions[i] ||
+				!plan.conditions[i]->CollectDrawVariables(plan.drawVariables) ||
+				plan.drawVariables.size() > plan.MaxDrawVariables) {
+				plan.drawVariables.clear();
+				break;
+			}
+		}
+	}
 	return plan;
 }
 

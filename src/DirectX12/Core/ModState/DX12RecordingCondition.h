@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 // Recording-time fast path for the side-effect-free conditions used by draw overrides.
@@ -341,6 +342,31 @@ class DX12RecordingCondition
 	}
 
 public:
+	using DrawVariable = std::pair<std::wstring, std::wstring>;
+
+	bool CollectDrawVariables(std::vector<DrawVariable> &variables) const
+	{
+		if (branch == Branch::Else || branch == Branch::EndIf)
+			return true;
+		const auto collect = [&](const Operand &operand) {
+			if (operand.input == Input::Literal)
+				return true;
+			if (operand.input != Input::Variable)
+				return false;
+			const auto key = std::tie(operand.name, operand.qualifiedName);
+			const auto matches = [&](const DrawVariable &variable) {
+				return std::tie(variable.first, variable.second) == key;
+			};
+			if (std::ranges::none_of(variables, matches))
+				variables.emplace_back(operand.name, operand.qualifiedName);
+			return true;
+		};
+		const auto pure = [&](const Term &term) { return collect(term.lhs) && collect(term.rhs); };
+		if (grouped)
+			return std::ranges::all_of(grouped->predicates, pure);
+		return !terms.empty() && std::ranges::all_of(terms, pure);
+	}
+
 	static std::optional<DX12RecordingCondition> Compile(const std::wstring &rawLine, std::wstring_view ns = {})
 	{
 		const auto line = MigotoIniCommandListUtils::ToLower(MigotoIniCommandListUtils::Trim(rawLine));

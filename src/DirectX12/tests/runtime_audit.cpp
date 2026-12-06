@@ -11232,6 +11232,40 @@ static void TestRecordingConditions()
 	using Vm = MigotoCommandVmUtils;
 	const unsigned previousVariants = DX12RecordingVariants::Mask();
 	DX12RecordingVariants::Set(0);
+	{
+		using Kind = Bunny::CommandListActionKind;
+		std::vector<Bunny::CommandListAction> actions(7);
+		actions[0].kind = Kind::ControlFlow;
+		actions[0].key = L"if $selection == 1";
+		actions[1].kind = Kind::SetShaderResource;
+		actions[1].target.stage = Bunny::CommandListShaderStage::Pixel;
+		actions[2].kind = Kind::DrawIndexed;
+		actions[3].kind = Kind::ControlFlow;
+		actions[3].key = L"else";
+		actions[4] = actions[1];
+		actions[5].kind = Kind::DrawIndexed;
+		actions[6].kind = Kind::ControlFlow;
+		actions[6].key = L"endif";
+		for (auto &action : actions)
+			action.iniNamespace = L"drawselection";
+		auto plan = BuildDx12InterpretedTextureActionsPlan(actions);
+		Vm::State vm;
+		Vm::SetGlobal(L"$selection", 1);
+		const auto *first = plan.SelectDrawActions(actions, vm, 1);
+		Require(first && *first == std::vector<size_t>{1, 2} && plan.SelectDrawActions(actions, vm, 1) == first,
+			"draw selection keeps the matching material writes and draws in order");
+		Vm::SetGlobal(migoto::NamespacedVariable(L"$selection", L"drawselection"), 2);
+		const auto *changed = plan.SelectDrawActions(actions, vm, 1);
+		Require(changed && *changed == std::vector<size_t>{4, 5},
+			"a scoped variable change invalidates the previous draw selection");
+		vm.PushLocalScope();
+		vm.localScopes.back()[L"$selection"] = 1;
+		Require(!plan.SelectDrawActions(actions, vm, 1), "delegate local variable shadowing to the VM");
+		vm.PopLocalScope();
+		actions[1].kind = Kind::VariableAssignment;
+		plan = BuildDx12InterpretedTextureActionsPlan(actions);
+		Require(!plan.SelectDrawActions(actions, vm, 2), "delegate effectful draw lists to the VM");
+	}
 	DX12RecordingConditionTestInputs legacyInput, compiledInput;
 	Vm::State legacy, compiled;
 	const auto configure = [](Vm::State &vm, DX12RecordingConditionTestInputs &input) {

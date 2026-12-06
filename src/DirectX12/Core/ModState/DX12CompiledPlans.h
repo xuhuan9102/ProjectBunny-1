@@ -121,8 +121,12 @@ public:
 	std::vector<std::optional<DX12PreparedComputeParameter>> parameters;
 	std::vector<std::optional<DX12PreparedIndexSample>> indexSamples;
 	std::vector<std::shared_ptr<const Bunny::CommandListConfig>> runTargets;
+	std::vector<DX12RecordingCondition::DrawVariable> drawVariables;
+	static constexpr size_t MaxDrawVariables = 64;
 	bool hasDescriptorChecks = false;
 	bool ApplyComputeAction(MigotoCommandVmUtils::State &vm, size_t &index, const Bunny::CommandListAction &action) const;
+	const std::vector<size_t> *SelectDrawActions(const std::vector<Bunny::CommandListAction> &actions,
+		const MigotoCommandVmUtils::State &vm, UINT64 generation) const;
 };
 
 

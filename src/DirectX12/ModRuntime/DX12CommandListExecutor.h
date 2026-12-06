@@ -2448,6 +2448,20 @@ public:
 			if (!mDescriptorTargetScratch.empty())
 				PrimeDescriptorTextureOverrideCacheForTargets(&mDescriptorTargetScratch);
 		}
+		if (actionPlan && mReplacement) {
+			if (const auto *selected = actionPlan->SelectDrawActions(commandList.actions, mVm, mReloadGeneration)) {
+				observedDynamicCommandState = true;
+				for (const size_t index : *selected) {
+					const auto &action = commandList.actions[index];
+					if (action.kind == Bunny::CommandListActionKind::SetShaderResource)
+						ApplySetDescriptorResourceAction(action.target, action.resource, action.preserveSrvOnNull);
+					else
+						AppendDraw(action);
+				}
+				LeaveCommandList();
+				return;
+			}
+		}
 		CommandVmRunScope vmScope(&mVm, includePost);
 		for (size_t index = 0; index < commandList.actions.size(); ++index) {
 			const auto &action = commandList.actions[index];
