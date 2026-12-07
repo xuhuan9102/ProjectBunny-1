@@ -171,6 +171,40 @@ void TestDirectSrvSlotLifetime(ID3D12Device *device)
 		Require(value == wanted, "the retained or reused descriptor addresses the intended GPU resource");
 	};
 
+	{
+		constexpr UINT64 oneMiB = 1024 * 1024;
+		std::vector<std::unique_ptr<List>> retained;
+		ComPtr<ID3D12Resource> secondDonorBuffer;
+		for (unsigned i = 0; i < 11; ++i) {
+			auto recording = std::make_unique<List>(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+			const unsigned buffers = i < 10 ? 6 : 4;
+			for (unsigned n = 0; n < buffers; ++n) {
+				auto buffer = DX12AuditAcquireRecordedStreamBuffer(device, native(*recording), oneMiB);
+				Require(buffer != nullptr, "fill the ordinary shared stream budget");
+				if (i == 0 && n == 1)
+					secondDonorBuffer = buffer;
+			}
+			Check(recording->list->Close());
+			retained.push_back(std::move(recording));
+		}
+		List requester(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		Require(!DX12AuditAcquireRecordedStreamBuffer(device, native(requester), oneMiB),
+			"budget pressure cannot reclaim any live allocator leases");
+		auto &donor = *retained.front();
+		Check(donor.list->Reset(donor.allocator.Get(), nullptr));
+		Require(!DX12AuditAcquireRecordedStreamBuffer(device, native(requester), oneMiB),
+			"resetting the command list alone keeps its earlier stream buffers leased");
+		Check(donor.list->Close());
+		Check(donor.allocator->Reset());
+		Require(DX12AuditAcquireRecordedStreamBuffer(device, native(requester), oneMiB) != nullptr,
+			"a different allocator can reclaim an idle stream buffer after native allocator Reset");
+		Check(donor.list->Reset(donor.allocator.Get(), nullptr));
+		Require(DX12AuditAcquireRecordedStreamBuffer(device, native(donor), oneMiB) == secondDonorBuffer,
+			"reclaiming under pressure leaves the donor's other idle buffers available for reuse");
+		Check(donor.list->Close());
+		Check(requester.list->Close());
+	}
+
 	List first(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 	D3D12_GPU_DESCRIPTOR_HANDLE firstHandle{};
 	Require(resolve(first, firstPatch, firstHandle), "reserve the single slot");
