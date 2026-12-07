@@ -3335,6 +3335,7 @@ static bool RunComputeWithNativeTables(ID3D12Device *device, ID3D12GraphicsComma
 				DX12RuntimeState::GetPresentCount();
 			const std::array<UINT, 4> context{static_cast<UINT>(frame),
 				static_cast<UINT>(generation), static_cast<UINT>(generation >> 32), 0};
+			gpu.SetRecordingContext(context[0], generation, program.renderedRecordingContext);
 			list->SetComputeRoot32BitConstants(i, static_cast<UINT>(context.size()), context.data(), 0);
 		} else if (binding.nativeTable)
 			list->SetComputeRootDescriptorTable(i, {arguments[i]});

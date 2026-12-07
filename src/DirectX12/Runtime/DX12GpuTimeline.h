@@ -44,6 +44,11 @@ public:
 	~Scope() { if (list) End(); }
 	Scope(const Scope &) = delete;
 	Scope &operator=(const Scope &) = delete;
+	void SetRecordingContext(UINT frame, UINT64 generation, bool renderedClock) const
+	{
+		if (list)
+			RecordContext(frame, generation, renderedClock);
+	}
 
 private:
 	void Begin(unsigned epoch, RecordingPtr &recording, ID3D12GraphicsCommandList *list,
@@ -52,6 +57,7 @@ private:
 		std::wstring_view label, UINT64 a, UINT64 b, UINT64 c);
 	void BeginEntry(Recording &recording, ID3D12GraphicsCommandList *list, Kind kind,
 		std::wstring_view label, UINT64 a, UINT64 b, UINT64 c);
+	void RecordContext(UINT frame, UINT64 generation, bool renderedClock) const;
 	void End();
 	ID3D12GraphicsCommandList *list = nullptr;
 	Recording *recording = nullptr;

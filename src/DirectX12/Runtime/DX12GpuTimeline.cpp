@@ -6,6 +6,7 @@
 #include <array>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include <wrl/client.h>
@@ -16,11 +17,19 @@ using Microsoft::WRL::ComPtr;
 std::atomic<unsigned> Active{0};
 std::atomic<unsigned> TaggedLists{0};
 
+struct ComputeRecordingContext
+{
+	UINT frame;
+	UINT64 generation;
+	bool renderedClock;
+};
+
 struct Entry
 {
 	Kind kind;
 	UINT64 a, b, c;
 	std::wstring label;
+	std::optional<ComputeRecordingContext> context;
 };
 
 struct Recording
@@ -83,6 +92,7 @@ struct Row
 	UINT64 beginTick, endTick, beginQpc, endQpc, frequency;
 	UINT64 a, b, c;
 	std::wstring label;
+	std::optional<ComputeRecordingContext> context;
 };
 
 std::mutex gate;
@@ -193,7 +203,8 @@ bool MakeReadback(ID3D12Device *device, UINT count, UINT node, ID3D12Resource **
 }
 
 void AddRow(const Packet &packet, Kind kind, const void *list, unsigned ordinal,
-	const UINT64 *ticks, UINT64 a, UINT64 b, UINT64 c, std::wstring_view label = {})
+	const UINT64 *ticks, UINT64 a, UINT64 b, UINT64 c, std::wstring_view label = {},
+	std::optional<ComputeRecordingContext> context = std::nullopt)
 {
 	if (!ticks[0] || ticks[1] < ticks[0] || rows.size() >= MaxEntries + MaxPackets) {
 		++lostPackets;
@@ -203,7 +214,7 @@ void AddRow(const Packet &packet, Kind kind, const void *list, unsigned ordinal,
 		packet.type, packet.present, packet.cpuReady, packet.cpuBegin, packet.cpuEnd,
 		kind == Kind::Packet ? packet.latestListClose : 0,
 		kind == Kind::Packet ? static_cast<UINT>(packet.lists.size()) : 0, ticks[0], ticks[1],
-		ToQpc(packet, ticks[0]), ToQpc(packet, ticks[1]), packet.frequency, a, b, c, std::wstring(label)});
+		ToQpc(packet, ticks[0]), ToQpc(packet, ticks[1]), packet.frequency, a, b, c, std::wstring(label), context});
 }
 
 void Publish(const Packet &packet)
@@ -228,7 +239,7 @@ void Publish(const Packet &packet)
 			unsigned ordinal = 0;
 			for (const auto &entry : slice.recording->entries) {
 				const UINT64 *span = ticks + slice.firstTick + ordinal * 2;
-				AddRow(packet, entry.kind, slice.list, ++ordinal, span, entry.a, entry.b, entry.c, entry.label);
+				AddRow(packet, entry.kind, slice.list, ++ordinal, span, entry.a, entry.b, entry.c, entry.label, entry.context);
 			}
 		}
 	}
@@ -439,7 +450,7 @@ void Scope::BeginEntry(Recording &state, ID3D12GraphicsCommandList *raw, Kind ki
 		return;
 	}
 	const UINT index = static_cast<UINT>(state.entries.size()) * 2;
-	state.entries.push_back({kind, a, b, c, std::wstring(label)});
+	state.entries.push_back({kind, a, b, c, std::wstring(label), std::nullopt});
 	list = raw;
 	recording = &state;
 	last = index + 1;
@@ -452,6 +463,11 @@ void Scope::End()
 {
 	list->EndQuery(recording->heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, last);
 	activeScope = parent;
+}
+
+void Scope::RecordContext(UINT frame, UINT64 generation, bool renderedClock) const
+{
+	recording->entries[last / 2].context = ComputeRecordingContext{frame, generation, renderedClock};
 }
 
 void Seal(const RecordingPtr &recording, HRESULT result)
@@ -642,6 +658,12 @@ std::string Read(unsigned id, unsigned offset)
 				",\"observed_list_closes\":" + std::to_string(row.closedLists);
 		if (!row.label.empty())
 			result += ",\"label\":" + DX12Mcp::Quote(row.label);
+		if (row.context) {
+			const auto &context = *row.context;
+			result += ",\"recording_frame\":" + std::to_string(context.frame) +
+				",\"recording_generation\":" + std::to_string(context.generation) +
+				",\"recording_clock\":" + DX12Mcp::Quote(context.renderedClock ? "rendered" : "present");
+		}
 		result += '}';
 	}
 	return result + "]}";

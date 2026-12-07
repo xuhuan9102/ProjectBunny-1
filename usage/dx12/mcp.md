@@ -159,6 +159,8 @@ TIMING 版默认保留帧时间，显示性能 HUD 时会记录 API 明细。需
 
 命中模组替换时，时间线还可返回带 `label` 的内部命令，包括计算着色器段名、IB/VB 取样、门控参数复制和替换绘制。这些区间可以嵌套在原生 Draw、Dispatch 或提交区间中。统计 GPU 耗时请按同一队列的时间区间合并，避免重复累计外层和内层。
 
+计算着色器使用录制上下文时，Dispatch 条目还包含传给着色器的 `recording_frame` 和 `recording_generation`。`recording_clock` 为 `rendered` 时使用实际渲染帧计数，为 `present` 时使用 Present 计数。这些值可用于将帧生成开启时的 GPU 执行与产生该命令的录制对齐。
+
 `waits` 开启时，`QueueWait` 也有独立的 GPU 时间戳区间。其参数包含 Fence 目标值、CPU 入队时观察到的已完成值和调用结果。标记本身会经过 GPU 调度。可结合 `dx12_submit_wake_trace` 中同地址、同值的 Signal，核对生产队列和提交时刻。
 
 用 `dx12_gpu_timeline_status` 等待 GPU 回读完成，再用 `dx12_gpu_timeline_events` 分页读取。屏障数组和 ExecuteIndirect 请求各自保留原有批次边界。渲染通道内、受谓词门控、受保护或捕获前录完的列表可能只有批次时间。查看未计时列表和跳过条目的计数。各队列可以重叠执行，逐命令区间可用于定位延迟，帧级 GPU Busy 和 GPU Wait 以 PresentMon 的口径单独报告。

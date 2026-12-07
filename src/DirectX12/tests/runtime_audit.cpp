@@ -1651,6 +1651,7 @@ void TestGpuTimelineReload(ID3D12Device *device)
 	{
 		Timeline::Scope marker(recording, list.list.Get(), device, true, Timeline::Kind::Barrier);
 		Timeline::Scope nested(list.list.Get(), Timeline::Kind::ModDispatch, L"CustomShader\\Audit", 2, 1, 1);
+		nested.SetRecordingContext(24, 0x100000012ull, true);
 	}
 	Check(list.list->Close());
 	LARGE_INTEGER beforeSeal{}, afterSeal{};
@@ -1676,7 +1677,9 @@ void TestGpuTimelineReload(ID3D12Device *device)
 	const std::string json = Timeline::Read(capture, 0);
 	Require(json.find("\"kind\":\"ModDispatch\"") != std::string::npos &&
 		json.find("\"label\":\"CustomShader\\\\Audit\"") != std::string::npos &&
-		json.find("\"args\":[2,1,1]") != std::string::npos, "nested GPU commands expose their own labels and arguments");
+		json.find("\"args\":[2,1,1]") != std::string::npos &&
+		json.find("\"recording_frame\":24,\"recording_generation\":4294967314,\"recording_clock\":\"rendered\"") != std::string::npos,
+		"nested GPU commands expose their own labels, arguments, and recording context");
 	const std::string closeField = "\"cpu_latest_list_close_qpc\":";
 	const size_t closeAt = json.find(closeField);
 	Require(closeAt != std::string::npos && json.find("\"observed_list_closes\":1") != std::string::npos,
