@@ -362,7 +362,7 @@ bool DX12GpuDispatchArguments::Prepare(ID3D12Device *device, DX12ComputeBufferSo
 		view.byteWidth > desc.Width - view.resourceOffset)
 		return false;
 	view.resourceOffset += byteOffset;
-	if (source.state == D3D12_RESOURCE_STATE_GENERIC_READ && view.resourceOffset % sizeof(UINT) == 0) {
+	if ((source.state & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) && view.resourceOffset % sizeof(UINT) == 0) {
 		buffer = view.resource;
 		offset = view.resourceOffset;
 		return true;

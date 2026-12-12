@@ -3412,21 +3412,6 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	auto &working = scratch.working;
 	DX12CapturedTextureReads capturedReads;
 	const auto recording = CurrentRecordingSnapshots(state);
-	std::optional<DX12GpuDispatchArguments> arguments;
-	if (indirect) {
-		const auto name = gResourceAliases.HasAny() ? gResourceAliases.Resolve(indirect->resource) : indirect->resource;
-		DX12ComputeBufferSource source;
-		if (!ResolveComputeBufferSource(device, name, recording.get(), session, source))
-			return false;
-		source.view.resource = DX12WrapperRuntimeUtils::UnwrapResource(source.view.resource.Get());
-		auto *storage = RecordingResources(list);
-		arguments.emplace();
-		if (!storage || !arguments->Prepare(device, std::move(source), indirect->byteOffset, storage->indirectArguments))
-			return false;
-		arguments->signature = DX12GetComputeDispatchSignature(device);
-		if (!arguments->signature)
-			return false;
-	}
 	ComputeBufferBindings buffers(device, recording.get(), session);
 	DX12InheritedComputeViews gameViews;
 	std::vector<std::pair<size_t, DX12InheritedComputeView>> inherited;
@@ -3472,6 +3457,33 @@ bool DX12RunCustomCompute(ID3D12Device *device, ID3D12GraphicsCommandList *comma
 	}
 	if (reloadGeneration != DX12ModGetReloadGenerationFast() || !buffers.CanCopy(working))
 		return false;
+	std::optional<DX12GpuDispatchArguments> arguments;
+	if (indirect) {
+		const auto name = gResourceAliases.HasAny() ? gResourceAliases.Resolve(indirect->resource) : indirect->resource;
+		DX12ComputeBufferSource source;
+		if (!ResolveComputeBufferSource(device, name, recording.get(), session, source))
+			return false;
+		source.view.resource = DX12WrapperRuntimeUtils::UnwrapResource(source.view.resource.Get());
+		// A recording-local UAV already consumed as an SRV can provide the
+		// arguments in that same read interval. BuildComputeBarriers transitions
+		// it once and restores its previous state after ExecuteIndirect.
+		const auto read = working.find(source.view.resource.Get());
+		const auto *written = DX12FindWrittenComputeBuffer(&session, name);
+		if (inherited.empty() && written && written->view.resource == source.view.resource &&
+			read != working.end() && !read->second.write && read->second.initialState == source.state &&
+			(read->second.readState & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) &&
+			(source.view.resourceOffset + indirect->byteOffset) % sizeof(UINT) == 0) {
+			read->second.readState |= D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+			source.state = read->second.readState;
+		}
+		auto *storage = RecordingResources(list);
+		arguments.emplace();
+		if (!storage || !arguments->Prepare(device, std::move(source), indirect->byteOffset, storage->indirectArguments))
+			return false;
+		arguments->signature = DX12GetComputeDispatchSignature(device);
+		if (!arguments->signature)
+			return false;
+	}
 	std::optional<DX12RecordedPredicate> predicate;
 	const ResolvedBinding *predicateOutput = nullptr;
 	if (spec.memoizeComputePredicate && !arguments && inherited.empty() &&
