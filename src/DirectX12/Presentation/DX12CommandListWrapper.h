@@ -631,6 +631,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				&mRuntimeState, drawFlags,
 				[this, VertexCountPerInstance, InstanceCount,
 					StartVertexLocation, StartInstanceLocation]() {
+					DX12_PROF_API_SCOPE(DrawInstanced);
 					mOrigDrawInstanced(mCommandList, VertexCountPerInstance,
 						InstanceCount, StartVertexLocation, StartInstanceLocation);
 				})) {
@@ -679,11 +680,12 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			return;
 		}
 		// Per-PSO noop fast path (see DX12DrawHookFlow::TryForwardNoopDraw).
-		if (mOrigDrawIndexedInstanced && !DX12ModMayHaveIndependentIndexedDraw(StartIndexLocation, IndexCountPerInstance) &&
+		if (mOrigDrawIndexedInstanced && !DX12DrawHookFlow::NeedsIndependentDrawMatch(StartIndexLocation, IndexCountPerInstance) &&
 			DX12DrawHookFlow::TryForwardNoopDraw(
 				&mRuntimeState, drawFlags,
 				[this, IndexCountPerInstance, InstanceCount,
 					StartIndexLocation, BaseVertexLocation, StartInstanceLocation]() {
+					DX12_PROF_API_SCOPE(DrawIndexedInstanced);
 					mOrigDrawIndexedInstanced(mCommandList, IndexCountPerInstance,
 						InstanceCount, StartIndexLocation, BaseVertexLocation,
 						StartInstanceLocation);

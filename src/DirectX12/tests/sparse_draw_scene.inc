@@ -274,6 +274,27 @@ void TestSparseDrawScene(ID3D12Device *device)
 			constexpr auto replacement = DX12HotPathState::FLAG_DRAW_SRV_SLOT_REPLACEMENT;
 			Require(!DX12HotPathState::NeedsTextureHashTracking(replacement),
 				"fixed-slot replacements do not track native texture content without logical descriptors");
+			auto miss = std::make_unique<DX12SimulateContext>();
+			miss->drawDecision.resolved = true;
+			miss->drawDecision.reloadGeneration = DX12ModGetReloadGenerationFast();
+			unsigned forwarded = 0;
+			const auto forward = [&] { ++forwarded; };
+			const auto priorMask = DX12RecordingVariants::Mask();
+			DX12RecordingVariants::Set(0);
+			Require(DX12DrawHookFlow::TryForwardNoopDraw(miss.get(), replacement, forward) && forwarded == 1,
+				"a direct-slot PSO miss forwards the native draw once");
+			for (auto flag : {DX12HotPathState::FLAG_HUNT_ENABLED, DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE,
+				DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE, DX12HotPathState::FLAG_LIVE_READBACK})
+				Require(!DX12DrawHookFlow::TryForwardNoopDraw(miss.get(), replacement | flag, forward),
+					"observed draws still enter the full hook");
+			miss->ia.indexBufferStaticReplaced = true;
+			Require(!DX12DrawHookFlow::TryForwardNoopDraw(miss.get(), replacement, forward),
+				"native forwarding cannot skip an IA restore");
+			miss->ia.indexBufferStaticReplaced = false;
+			++miss->drawDecision.reloadGeneration;
+			Require(!DX12DrawHookFlow::TryForwardNoopDraw(miss.get(), replacement, forward) && forwarded == 1,
+				"stale PSO decisions cannot bypass a reload");
+			DX12RecordingVariants::Set(priorMask);
 			Require(DX12HotPathState::NeedsTextureHashTracking(replacement | DX12HotPathState::FLAG_HUNT_ENABLED),
 				"hunting can still request native texture hashes");
 		}

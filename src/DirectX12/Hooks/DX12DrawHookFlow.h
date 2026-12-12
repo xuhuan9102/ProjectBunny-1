@@ -4,6 +4,7 @@
 // Split out of DX12Hooks.h; include that umbrella header from existing code.
 
 #include "../Core/CommandState/DX12AnalysisOptions.h"
+#include "../Core/DX12RecordingVariants.h"
 #include "../DX12Core.h"
 
 #include "Nektra/NktHookLib.h"
@@ -22,6 +23,18 @@
 class DX12DrawHookFlow
 {
 public:
+	// The coarse mask aliases every 64 indices. Resolve only its hits against
+	// the published range table, without hashing any game buffer here.
+	static bool NeedsIndependentDrawMatch(UINT first, UINT count)
+	{
+		if (!DX12ModMayHaveIndependentIndexedDraw(first, count))
+			return false;
+		if (DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::GenericDrawForwarding))
+			return true;
+		const auto *snapshot = LoadCommandExecutionRuntimeSnapshot();
+		return !snapshot || snapshot->independentIndexedOverrides.contains(snapshot->IndexedRangeKey(first, count));
+	}
+
 	static bool CanForwardBoundIndexedDraw(
 		const DX12SimulateContext *state, UINT64 flags, UINT count, UINT first)
 	{
@@ -61,8 +74,8 @@ public:
 	// the entry tax (flag re-reads, telemetry counts, decision validation).
 	// Safe only when no per-draw bookkeeping can apply, hence the gates:
 	//   - hunt / frame analysis / shader dump need per-draw recording;
-	//   - shader descriptor tracking and draw-SRV slot replacement record
-	//     binding events before the interpreter's noop forward;
+	//   - logical descriptor consumers may require per-draw recording;
+	//     direct slots alone have no work on a PSO and range miss;
 	//   - redirected static IA / template IA bindings need the restore checks
 	//     the interpreter performs before forwarding;
 	//   - a pending present replacement must be recorded first;
@@ -81,7 +94,11 @@ public:
 				DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE |
 				DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE |
 				DX12HotPathState::FLAG_SHADER_DESCRIPTOR_TRACK |
-				DX12HotPathState::FLAG_DRAW_SRV_SLOT_REPLACEMENT))
+				DX12HotPathState::FLAG_LIVE_READBACK))
+			return false;
+		if ((drawFlags & DX12HotPathState::FLAG_DRAW_SRV_SLOT_REPLACEMENT) &&
+			(DX12StageGates::CompleteLogicalViews() ||
+			 DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::GenericDrawForwarding)))
 			return false;
 		if (DX12FrameAnalysisState::IsCaptureRequested())
 			return false;

@@ -312,6 +312,15 @@ void TestGpuIndexGate(ID3D12Device *device, bool typed = false)
 		rangeSnapshot->independentIndexedOverrides.at(rangeSnapshot->IndexedRangeKey(4, 3)).contains(ibHash) &&
 		!rangeSnapshot->independentIndexedOverrides.contains(rangeSnapshot->IndexedRangeKey(68, 3)),
 		"reload publishes exact index ranges even when two ranges share the coarse bit");
+	const auto drawVariants = DX12RecordingVariants::Mask();
+	DX12RecordingVariants::Set(0);
+	Require(DX12DrawHookFlow::NeedsIndependentDrawMatch(4, 3) &&
+		!DX12DrawHookFlow::NeedsIndependentDrawMatch(68, 3),
+		"range misses sharing the same bit can bypass indexed matching");
+	DX12RecordingVariants::Set(static_cast<unsigned>(DX12RecordingVariants::Option::GenericDrawForwarding));
+	Require(DX12DrawHookFlow::NeedsIndependentDrawMatch(68, 3),
+		"reference forwarding mode retains the coarse candidate");
+	DX12RecordingVariants::Set(drawVariants);
 	const auto independent = [&](ID3D12PipelineState *state, UINT first, UINT64 triangles) {
 		List recording(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 		auto *list = recording.list.Get();
