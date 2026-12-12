@@ -247,12 +247,17 @@ void TestSparseDrawScene(ID3D12Device *device)
 		"StructuredBuffer<float> pose:register(t0); RWStructuredBuffer<float> result:register(u0);"
 		"[numthreads(6,1,1)] void main(uint3 id:SV_DispatchThreadID){result[id.x]=pose[id.x];}", "cs_5_0");
 	writeBinary(name + "-palette.cso", markerCs->GetBufferPointer(), markerCs->GetBufferSize());
+	const auto gateCs = compile(
+		"RWStructuredBuffer<uint> gate:register(u0);"
+		"[numthreads(1,1,1)] void main(){gate[0]=1;gate[1]=0;gate[2]=0;gate[3]=0;}", "cs_5_0");
+	writeBinary(name + "-gate.cso", gateCs->GetBufferPointer(), gateCs->GetBufferSize());
 
 	// Both cases submit through the actual wrapper. The control drops only
 	// the compiled candidate table on this test's local command list.
-	constexpr std::tuple<UINT, bool, bool, bool> cases[]{{0, false, false, false}, {10, false, false, false},
-		{10, true, false, false}, {100, true, false, false}, {10, true, true, false}, {10, true, true, true}};
-	for (const auto &[selected, prefiltered, directCaller, rejectOne] : cases) {
+	constexpr std::tuple<UINT, bool, bool, bool, bool> cases[]{{0, false, false, false, false}, {10, false, false, false, false},
+		{10, true, false, false, false}, {100, true, false, false, false}, {10, true, true, false, false},
+		{10, true, true, true, false}, {10, true, true, true, true}};
+	for (const auto &[selected, prefiltered, directCaller, rejectOne, gpuGated] : cases) {
 		const UINT interval = selected ? drawCount / selected : drawCount + 1;
 		const bool smallPaletteTable = selected == targetMarkers.size() && prefiltered && !directCaller;
 		const UINT directBefore = DX12DirectDraw::auditedBatches.load(std::memory_order_relaxed);
@@ -284,10 +289,15 @@ void TestSparseDrawScene(ID3D12Device *device)
 				if (directCaller)
 					ini << "[ResourceSavedPalette]\n[CommandListSparseDirectCaller]\nvs-t0=ResourceBones\n"
 						"run=CommandListSavePalette\nvs-t0=null\nvs-t0=ResourceSavedPalette\n"
-						<< (rejectOne ? "vs-t1=null\n" : "") << "drawindexed=from_caller\n"
-						"[CommandListSavePalette]\nResourceSavedPalette=ref vs-t0\n";
+						<< (rejectOne && !gpuGated ? "vs-t1=null\n" : "")
+						<< (gpuGated ? "drawindexed=3,0,0\n" : "drawindexed=from_caller\n")
+						<< "[CommandListSavePalette]\nResourceSavedPalette=ref vs-t0\n";
 				if (rejectOne)
-					ini << "[CommandListSparseInvalidCaller]\nvs-t63=ResourceBones\ndrawindexed=from_caller\n";
+					ini << "[CommandListSparseInvalidCaller]\nvs-t63=ResourceBones\n"
+						<< (gpuGated ? "drawindexed=3,0,0\n" : "drawindexed=from_caller\n");
+				if (gpuGated)
+					ini << "[ResourceSparseGate]\ntype=RWStructuredBuffer\nstride=4\narray=4\ncompute_scope=recording\n"
+						"[CustomShaderSparseGate]\ncs=" << name << "-gate.cso\ncs-u0=ResourceSparseGate\ndispatch=1,1,1\n";
 				if (smallPaletteTable) {
 					ini << "[CustomShaderSparsePalette]\ncs=" << name << "-palette.cso\n"
 						"cs-t0=ResourceSparseNativePalette\ncs-u0=ResourceSparseSkinned\ndispatch=1,1,1\n"
@@ -302,9 +312,13 @@ void TestSparseDrawScene(ID3D12Device *device)
 						<< '\n';
 					if (directCaller) {
 						const bool otherPass = rejectOne && object == interval;
+						if (gpuGated)
+							ini << "match_indexed_draw=1\n";
 						ini << "match_first_index=0\nmatch_index_count=3\nif draw_rt_count() == " << (otherPass ? 0 : 1)
-							<< " && !ps_declares_texture(0)"
-							<< "\n    run_direct_draw_batch="
+							<< " && !ps_declares_texture(0)\n";
+						if (gpuGated)
+							ini << "    run=CustomShaderSparseGate\n    gpu_draw_gate=ResourceSparseGate\n    ib=ResourceIndices\n";
+						ini << "    run_direct_draw_batch="
 							<< (rejectOne && object == 0 ? "CommandListSparseInvalidCaller\n" : "CommandListSparseDirectCaller\n")
 							<< "endif\n";
 						continue;
@@ -474,12 +488,13 @@ void TestSparseDrawScene(ID3D12Device *device)
 			};
 			const bool pairOutput = channelMatches(0, 48) && channelMatches(8, 191) &&
 				channelMatches(16, 64) && channelMatches(24, 128);
-			const bool callerOutput = rejectOne ? pixelValue == 0xff0000ffu :
-				(pixelValue == 0xff8000ffu || pixelValue == 0xff7f00ffu);
+			const bool callerOutput = gpuGated
+				? channelMatches(0, 32) && channelMatches(8, 128) && channelMatches(16, 64) && channelMatches(24, 128)
+				: (rejectOne ? pixelValue == 0xff0000ffu : (pixelValue == 0xff8000ffu || pixelValue == 0xff7f00ffu));
 			const bool legacyOutput = pixelValue == 0xff80ff40u || pixelValue == 0xff7fff40u;
-			if (rejectOne && object == 0 && pixelValue == 0)
+			if (rejectOne && !gpuGated && object == 0 && pixelValue == 0)
 				continue;
-			const bool otherPass = rejectOne && object == interval;
+			const bool otherPass = rejectOne && (object == interval || (gpuGated && object == 0));
 			if (targetObject && !otherPass && (smallPaletteTable ? pairOutput : directCaller ? callerOutput : legacyOutput))
 				++replaced;
 			else if ((!targetObject || otherPass) && pixelValue == (0xff0000ffu | ((object % 128u) << 16)))
@@ -505,10 +520,10 @@ void TestSparseDrawScene(ID3D12Device *device)
 		printf("one instrumented frame: untargeted binding=%.3f ms drawing=%.3f ms; targeted binding=%.3f ms drawing=%.3f ms\n",
 			ms(bindingTime[0]), ms(drawTime[0]), ms(bindingTime[1]), ms(drawTime[1]));
 		const UINT expectedReplaced = selected - (rejectOne ? 2u : 0u);
-		Require(!incorrect && replaced == expectedReplaced && unchanged == drawCount - selected + rejectOne,
+		Require(!incorrect && replaced == expectedReplaced && unchanged == drawCount - selected + rejectOne + gpuGated,
 			"GPU output changed only for the selected draws and shader passes");
-		Require(primitives == drawCount + (smallPaletteTable ? selected : 0) - rejectOne,
-			"the GPU processes exactly two triangles only for batched targets");
+		Require(primitives == drawCount + (smallPaletteTable ? selected : 0) - (rejectOne && !gpuGated),
+			"guarded draws keep the native triangle when a required texture does not bind");
 		Require(directCaller || passthrough == (prefiltered ? drawCount - selected : 0),
 			"the production fast path proves exactly the nonmatching indexed draws");
 		if (smallPaletteTable) {
@@ -523,7 +538,7 @@ void TestSparseDrawScene(ID3D12Device *device)
 			const UINT writes = DX12DirectDraw::auditedSlotWrites.load(std::memory_order_relaxed) - writesBefore;
 			printf("without descriptor ledgers: %u direct calls, %u Mod slot writes; %llu primitives per frame\n",
 				direct, writes, primitives);
-			Require(direct == 28 * expectedReplaced && writes == (rejectOne ? 2u : 1u),
+			Require(direct == 28 * expectedReplaced && writes == (rejectOne && !gpuGated ? 2u : 1u),
 				"guarded direct draws skip invalid slots and leave other shader passes native");
 		}
 		if (diagnosticLog)
@@ -573,6 +588,7 @@ void TestSparseDrawScene(ID3D12Device *device)
 	for (const auto &extension : {".ini", ".ib", ".dds", ".cso"})
 		std::filesystem::remove(name + extension);
 	std::filesystem::remove(name + "-palette.cso");
+	std::filesystem::remove(name + "-gate.cso");
 	std::filesystem::remove(name + "-second.dds");
 	std::filesystem::remove(name + "-caller.dds");
 	DX12DirectDraw::reserveSlotsAtCreation.store(false, std::memory_order_relaxed);

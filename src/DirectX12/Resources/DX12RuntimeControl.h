@@ -132,7 +132,13 @@ public:
 		if (reserveDirectSRV)
 			Config.Ini().GetBool(L"System", L"reserve_direct_draw_slots", &reserveDirectSRV);
 		DX12DirectDraw::reserveSlotsAtCreation.store(reserveDirectSRV, std::memory_order_relaxed);
-		DX12DirectDraw::nextHeapReservation.store(DX12DirectDraw::MinimumReservation, std::memory_order_relaxed);
+		int startupSrvSlots = DX12DirectDraw::MinimumReservation;
+		if (reserveDirectSRV)
+			Config.Ini().GetInt(L"System", L"reserve_direct_draw_slot_count", &startupSrvSlots);
+		if (startupSrvSlots < static_cast<int>(DX12DirectDraw::MinimumReservation) ||
+			startupSrvSlots > static_cast<int>(DX12DirectDraw::MaximumReservation))
+			startupSrvSlots = DX12DirectDraw::MinimumReservation;
+		DX12DirectDraw::nextHeapReservation.store(static_cast<UINT>(startupSrvSlots), std::memory_order_relaxed);
 		DX12StageGates::Configure(Config.Ini(), huntingHudOnly || NativePassthrough);
 		int recordingVariants = 0;
 		if (ConfigLoaded && !NativePassthrough)

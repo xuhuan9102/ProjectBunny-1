@@ -675,8 +675,8 @@ public:
 			[](const auto &draw) { return bool(draw.indirect); }))
 			return;
 		const size_t count = mReplacement->draws.size() - first;
-		if ((count >= 2 || (count == 1 && mReplacement->draws[first].indexed &&
-				mReplacement->draws[first].fromCaller)) && mReplacement->dispatches.size() == dispatchCount)
+		if ((count >= 2 || (count == 1 && mReplacement->draws[first].indexed)) &&
+			mReplacement->dispatches.size() == dispatchCount)
 			mReplacement->draws[first].directBatchDrawCount = count;
 	}
 

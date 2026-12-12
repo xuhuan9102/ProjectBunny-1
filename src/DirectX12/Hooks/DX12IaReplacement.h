@@ -1714,12 +1714,15 @@ public:
 				return false;
 		}
 		std::shared_ptr<const DX12DirectDrawBatch> batch;
-		if (std::any_of(draws.begin(), draws.end(), [](const auto &draw) {
+		const bool directBatchRequested = draws.front().directBatchDrawCount != 0;
+		const bool strictDirect = DX12StageGates::Enabled(DX12StageGates::Gate::ModDrawSrvStrict);
+		if ((directBatchRequested && strictDirect) || std::any_of(draws.begin(), draws.end(), [](const auto &draw) {
 				return draw.orderedSrvPatches && !draw.orderedSrvPatches->empty();
 			})) {
 			if (draws.front().directBatchDrawCount == draws.size())
-				batch = DX12PrepareDirectDrawGroup(list, draws);
-			if (!batch && !replacement.geometryOnSrvFailure)
+				batch = draws.size() == 1 ? DX12PrepareDirectDraw(list, draws.front()) :
+					DX12PrepareDirectDrawGroup(list, draws);
+			if (!batch && (!replacement.geometryOnSrvFailure || strictDirect))
 				return false;
 		}
 
