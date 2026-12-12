@@ -17,10 +17,11 @@ enum class Option : unsigned {
 	ReinsertBufferState = 256,
 	InterpretGroupedConditions = 512,
 	LookupBarrierResources = 1024,
+	FullGenerationLookup = 2048,
 };
 
 inline constexpr unsigned modVisibleMask = 15;
-inline constexpr unsigned allowedMask = 2047;
+inline constexpr unsigned allowedMask = 4095;
 inline std::atomic<uint64_t> state{0};
 
 inline uint64_t State() { return state.load(std::memory_order_acquire); }

@@ -7,6 +7,7 @@
 #include "DX12Resources.h"
 #include "DX12Presentation.h"
 #include "DX12ResourceGenerationLookup.h"
+#include "Core/DX12RecordingVariants.h"
 #include <algorithm>
 #include <chrono>
 #include <unordered_set>
@@ -51,25 +52,46 @@ static UINT64 gDescriptorEpoch = 0;
 static UINT64 gDescriptorHistorySession = 0;
 static UINT64 gDescriptorHistoryFirstEpoch = 0;
 
-static UINT64 TrackedResourceGenerationLocked(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension)
+// A hint holds only a vector index, never ownership or a cached generation.
+// Under gResourceLock, a live primary pointer identifies its current record.
+// Aliases and hash collisions always fall back to the pointer map.
+static std::atomic<UINT> &ResourceIndexHint(ID3D12Resource *resource)
+{
+	static std::array<std::atomic<UINT>, 4096> indices{};
+	const auto key = reinterpret_cast<uintptr_t>(resource) >> 4;
+	return indices[(key ^ (key >> 12)) & (indices.size() - 1)];
+}
+
+static UINT64 TrackedResourceGenerationLocked(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension, bool useHint)
 {
 	dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
-	UINT64 generation = 0;
-	const auto found = gResourceByPtr.find(resource);
-	if (found != gResourceByPtr.end() && found->second < gResources.size()) {
-		const auto &record = gResources[found->second];
-		if (record.resource) {
+	if (!resource)
+		return 0;
+	if (useHint) {
+		const UINT index = ResourceIndexHint(resource).load(std::memory_order_relaxed) - 1;
+		if (index < gResources.size() && gResources[index].resource == resource) {
+			const auto &record = gResources[index];
 			dimension = record.desc.Dimension;
-			generation = record.identityGeneration;
+			return record.identityGeneration;
 		}
 	}
-	return generation;
+	const auto found = gResourceByPtr.find(resource);
+	if (found == gResourceByPtr.end() || found->second >= gResources.size())
+		return 0;
+	const auto &record = gResources[found->second];
+	if (!record.resource)
+		return 0;
+	if (useHint && record.resource == resource && found->second < UINT_MAX)
+		ResourceIndexHint(resource).store(static_cast<UINT>(found->second) + 1, std::memory_order_relaxed);
+	dimension = record.desc.Dimension;
+	return record.identityGeneration;
 }
 
 UINT64 DX12TrackedResourceGeneration(ID3D12Resource *resource, D3D12_RESOURCE_DIMENSION &dimension)
 {
 	AcquireSRWLockShared(&gResourceLock);
-	const UINT64 generation = TrackedResourceGenerationLocked(resource, dimension);
+	const UINT64 generation = TrackedResourceGenerationLocked(resource, dimension,
+		!DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::FullGenerationLookup));
 	ReleaseSRWLockShared(&gResourceLock);
 	return generation;
 }
@@ -78,9 +100,10 @@ void DX12LookupResourceGenerations(std::span<DX12ResourceGenerationQuery> querie
 {
 	if (queries.empty())
 		return;
+	const bool useHint = !DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::FullGenerationLookup);
 	AcquireSRWLockShared(&gResourceLock);
 	for (auto &query : queries)
-		query.generation = TrackedResourceGenerationLocked(query.resource, query.dimension);
+		query.generation = TrackedResourceGenerationLocked(query.resource, query.dimension, useHint);
 	ReleaseSRWLockShared(&gResourceLock);
 }
 

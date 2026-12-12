@@ -70,6 +70,27 @@ static void TestLegacyBarrierResourceIdentity(ID3D12Device *device)
 	DX12HotPathState::HookWorkFlags.store(coverage);
 	DX12RecordingVariants::Set(previous);
 	Require(aliasOrdered, "alias invalidation keeps its place within a batched transition lookup");
+	const auto recycle = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);
+	const auto desc = recycle->GetDesc();
+	const auto retire = [&] {
+		AcquireSRWLockExclusive(&gResourceLock);
+		InvalidateResourceLocked(recycle.Get());
+		ReleaseSRWLockExclusive(&gResourceLock);
+	};
+	DX12RecordingVariants::Set(0);
+	RecordResource(recycle.Get(), &desc, nullptr, nullptr, D3D12_RESOURCE_STATE_COPY_DEST);
+	const auto oldId = DX12TrackedBufferGeneration(recycle.Get());
+	Require(oldId && DX12TrackedBufferGeneration(recycle.Get()) == oldId,
+		"warm generation lookup agrees with the live record");
+	retire();
+	Require(!DX12TrackedBufferGeneration(recycle.Get()), "a retired allocation invalidates a warm index hint");
+	RecordResource(recycle.Get(), &desc, nullptr, nullptr, D3D12_RESOURCE_STATE_COPY_DEST);
+	const auto newId = DX12TrackedBufferGeneration(recycle.Get());
+	DX12RecordingVariants::Set(static_cast<unsigned>(DX12RecordingVariants::Option::FullGenerationLookup));
+	Require(newId && newId != oldId && DX12TrackedBufferGeneration(recycle.Get()) == newId,
+		"reused addresses always return the new generation in both lookup modes");
+	retire();
+	DX12RecordingVariants::Set(previous);
 	const auto completed = state.computeBufferStates.find(firstNative);
 	Require(!state.computeBufferStates.contains(secondNative) && completed != state.computeBufferStates.end() &&
 		completed->second.resourceGeneration == firstGeneration && completed->second.state == read,
