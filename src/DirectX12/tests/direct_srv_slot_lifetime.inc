@@ -243,6 +243,23 @@ void TestDirectSrvSlotLifetime(ID3D12Device *device)
 	}
 	{
 		List compute(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		constexpr UINT64 streamBytes = 3 * 1024 * 1024 + 40;
+		const auto a = DX12AcquireRecordedComputeBuffer(device, native(compute), streamBytes);
+		const auto b = DX12AcquireRecordedComputeBuffer(device, native(compute), streamBytes);
+		Require(a && b && a != b && a->GetDesc().Width == streamBytes && b->GetDesc().Width == streamBytes,
+			"two medium compute outputs retain independent exact-size allocations");
+		Require(DX12AuditAcquireRecordedStreamBuffer(device, native(compute), 4 * 1024 * 1024) != nullptr,
+			"paired compute outputs leave the small stream quota available");
+		Check(compute.list->Close());
+		Check(compute.allocator->Reset());
+		Check(compute.list->Reset(compute.allocator.Get(), nullptr));
+		Require(DX12AcquireRecordedComputeBuffer(device, native(compute), streamBytes) == a &&
+			DX12AcquireRecordedComputeBuffer(device, native(compute), streamBytes) == b,
+			"successful allocator reset makes both medium compute outputs reusable");
+		Check(compute.list->Close());
+	}
+	{
+		List compute(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 		constexpr UINT64 largeBytes = 8 * 1024 * 1024;
 		const auto current = DX12AcquireRecordedComputeBuffer(device, native(compute), largeBytes);
 		const auto previous = DX12AcquireRecordedComputeBuffer(device, native(compute), largeBytes);

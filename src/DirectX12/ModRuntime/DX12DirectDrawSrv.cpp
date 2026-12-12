@@ -695,14 +695,21 @@ public:
 		// share backing buffers across different index counts. Keep the UAV
 		// path's exact-width allocation contract.
 		const UINT64 capacity = stream ? allocationBytes : bytes;
-		if (allocationBytes > MaximumBytes) {
+		// Leave room for the current and previous outputs of two streams in
+		// the small pool. Wider compute outputs use the existing bounded pool
+		// with idle reclamation, even if one output would fit by itself.
+		const bool largeOutput = initialState == D3D12_RESOURCE_STATE_COMMON &&
+			(flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && allocationBytes > MaximumBytes / 4;
+		if (largeOutput) {
 			if (auto *entry = FindAvailableRecordedStreamBuffer(largeEntries, capacity, flags, initialState, stream)) {
 				entry->used = true;
 				DX12_PROF_COUNT("Rm.RecordingLargeComputeBufferReused");
 				DX12_PROF_COUNT("Rm.RecordingComputeBufferReused");
 				return entry->resource;
 			}
-			return AllocateLargeComputeBuffer(device, capacity, allocationBytes, flags);
+			auto resource = AllocateLargeComputeBuffer(device, capacity, allocationBytes, flags);
+			if (resource || allocationBytes > MaximumBytes)
+				return resource;
 		}
 		return AcquireSmallBuffer(device, capacity, allocationBytes, flags, initialState, stream, drawArguments);
 	}
