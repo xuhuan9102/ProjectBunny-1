@@ -11294,6 +11294,21 @@ static void TestRecordingConditions()
 	};
 	configure(legacy, legacyInput);
 	configure(compiled, compiledInput);
+	const std::wstring dispatchFilter = L"if thread_group_count_x == 250 && thread_group_count_y == 1 && thread_group_count_z == 1";
+	const auto filter = DX12RecordingCondition::Compile(dispatchFilter);
+	Require(filter && filter->HasTypedExpression(), "prepare a dispatch dimension filter at load time");
+	for (const auto &counts : {std::array<UINT, 3>{250, 1, 1}, {220, 1, 1}, {250, 0, 1}, {250, 1, 2}}) {
+		Vm::State reference, fast;
+		reference.call.type = DrawCall::Dispatch;
+		reference.call.ThreadGroupCountX = counts[0];
+		reference.call.ThreadGroupCountY = counts[1];
+		reference.call.ThreadGroupCountZ = counts[2];
+		fast.call = reference.call;
+		reference.ApplyControlFlow(dispatchFilter, L"");
+		filter->Apply(fast, L"", true);
+		Require(reference.Active() == fast.Active() && fast.Active() == (counts == std::array<UINT, 3>{250, 1, 1}),
+			"the same dispatch plan reads all three live group counts on each use");
+	}
 	const std::wstring lines[] = {
 		L"if ResourceBodyVertices->size == 7684480 && ResourceOther->size > 0 && compute_dispatch_succeeded",
 		L"if draw_rt_count() == 4 && ps_declares_texture(3) && ps_declares_texture(4) && ps_declares_texture(6)",

@@ -14,7 +14,8 @@ class DX12RecordingCondition
 {
 	using Vm = MigotoCommandVmUtils;
 
-	enum class Input { Literal, Variable, ComputeSucceeded, RenderTargetCount, DeclaresTexture, ResourceSize };
+	enum class Input { Literal, Variable, ComputeSucceeded, RenderTargetCount, DeclaresTexture, ResourceSize,
+		ThreadGroupsX, ThreadGroupsY, ThreadGroupsZ };
 	enum class Compare { Truth, Not, Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual };
 
 	struct Operand
@@ -29,6 +30,9 @@ class DX12RecordingCondition
 		{
 			switch (input) {
 			case Input::Literal: return literal;
+			case Input::ThreadGroupsX: return context.call ? static_cast<float>(context.call->ThreadGroupCountX) : 0.f;
+			case Input::ThreadGroupsY: return context.call ? static_cast<float>(context.call->ThreadGroupCountY) : 0.f;
+			case Input::ThreadGroupsZ: return context.call ? static_cast<float>(context.call->ThreadGroupCountZ) : 0.f;
 			case Input::Variable:
 				return static_cast<float>(prepared ? Vm::ReadPreparedUserVariable(context, name,
 					preparedNamespace && !qualifiedName.empty() ? &qualifiedName : nullptr) :
@@ -149,6 +153,11 @@ class DX12RecordingCondition
 		if (text.empty())
 			return {};
 		Operand result;
+		if (text == L"thread_group_count_x" || text == L"thread_group_count_y" || text == L"thread_group_count_z") {
+			result.input = text.back() == L'x' ? Input::ThreadGroupsX :
+				text.back() == L'y' ? Input::ThreadGroupsY : Input::ThreadGroupsZ;
+			return result;
+		}
 		if (text.starts_with(L"resource") && text.ends_with(L"->size")) {
 			result.input = Input::ResourceSize;
 			result.name = Trim(text.substr(0, text.size() - 6));
