@@ -387,6 +387,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_gpu_index_gate COMMAND dx12_runtime_audit --gpu-index-gate)
     add_test(NAME dx12_gpu_index_gate_typed COMMAND dx12_runtime_audit --gpu-index-gate-typed)
     add_test(NAME dx12_legacy_barrier_resources COMMAND dx12_runtime_audit --legacy-barrier-resources)
+    add_test(NAME dx12_resource_map_lifetime COMMAND dx12_runtime_audit --resource-map-lifetime)
     add_test(NAME dx12_direct_srv_slot_lifetime COMMAND dx12_runtime_audit --direct-srv-slot-lifetime)
     add_test(NAME dx12_early_configuration COMMAND dx12_runtime_audit --early-config)
     add_test(NAME dx12_declared_mod_buffer_arrays COMMAND dx12_runtime_audit --declared-mod-buffer-arrays)
@@ -416,7 +417,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_cached_compute_pipeline COMMAND dx12_runtime_audit --cached-compute-pipeline)
     add_test(NAME dx12_async_barrier_collect COMMAND dx12_runtime_audit --async-barrier-collect)
     set_tests_properties(dx12_runtime_audit dx12_game_graphics_shaders dx12_static_draw_abort dx12_graphics_preset_signals dx12_gpu_timeline_reload dx12_present_command_lists dx12_gpu_draw_arguments dx12_gpu_indexed_draw_arguments dx12_early_configuration dx12_declared_mod_buffer_arrays
-        dx12_gpu_index_gate dx12_gpu_index_gate_typed dx12_legacy_barrier_resources dx12_direct_srv_slot_lifetime
+        dx12_gpu_index_gate dx12_gpu_index_gate_typed dx12_legacy_barrier_resources dx12_resource_map_lifetime dx12_direct_srv_slot_lifetime
         dx12_named_compute_buffer_views dx12_custom_compute_commands dx12_bound_srv_formats dx12_physical_descriptor_shadow
         dx12_logical_views_without_cbv
         dx12_hunting_descriptor_current dx12_hunting_focus dx12_shader_regex_runtime

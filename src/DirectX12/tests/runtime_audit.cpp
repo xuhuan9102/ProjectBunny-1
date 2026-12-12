@@ -2398,6 +2398,7 @@ void TestBarrierGroups(ID3D12Device *device)
 
 #include "analysis_resource_lifetime.inc"
 #include "barrier_recording_profile.inc"
+#include "resource_map_lifetime.inc"
 
 void TestFrameAnalysisCaptureDefaults()
 {
@@ -11591,6 +11592,10 @@ int main(int argc, char **argv)
 				TestParallelTextureUpload(device.Get(), workers);
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
+		if (argc == 2 && !strcmp(argv[1], "--resource-map-lifetime")) {
+			TestResourceMapLifetime(device.Get());
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
 		if (barrierProfile || (argc == 2 && !strcmp(argv[1], "--legacy-barrier-resources"))) {
 			TestLegacyBarrierResourceIdentity(device.Get());
 			if (barrierProfile)
@@ -11863,6 +11868,7 @@ int main(int argc, char **argv)
 		TestOrderedGraphicsSrv(device.Get());
 		TestCallerInputLayout(device.Get());
 		TestPreSkinDispatchParameters(device.Get());
+		TestResourceMapLifetime(device.Get());
 		TestImmutableUploadAllocator(device.Get());
 		TestNativePaletteUploads(device.Get());
 		TestDeclaredModBufferArrays(device.Get());

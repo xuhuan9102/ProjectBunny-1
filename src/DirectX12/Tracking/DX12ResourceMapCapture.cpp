@@ -8,22 +8,54 @@
 #include "DX12Presentation.h"
 #include <algorithm>
 #include <chrono>
-#include <unordered_set>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 #include <intrin.h>
 
 
-static SRWLOCK gCpuMappableResourceLock = SRWLOCK_INIT;
-static std::unordered_set<ID3D12Resource*> gCpuMappableResources;
-static std::atomic<UINT64> gCpuMappableResourceGeneration{1};
+// A resource can be destroyed while persistently mapped. Keep the outstanding
+// maps on its registration so retirement on any thread removes them before
+// the native address can be reused. Only pair calls from the same thread.
+struct DX12ResourceMapTracking
+{
+	UINT64 thread;
+	UINT subresource;
+	UINT mapDepth;
+	void *data;
+};
+
+struct DX12CpuMappableResource
+{
+	bool upload;
+	std::vector<DX12ResourceMapTracking> mappings;
+};
+
+static std::mutex gCpuMappableResourceLock;
+static std::unordered_map<ID3D12Resource *, DX12CpuMappableResource> gCpuMappableResources;
+
+static UINT64 MappingThreadToken()
+{
+	// A Windows thread ID can be recycled while the allocation is still live.
+	static std::atomic<UINT64> next{1};
+	static thread_local const UINT64 token = next.fetch_add(1, std::memory_order_relaxed);
+	return token;
+}
 
 void RegisterCpuMappableResource(ID3D12Resource *resource)
 {
 	if (!resource)
 		return;
-	AcquireSRWLockExclusive(&gCpuMappableResourceLock);
-	if (gCpuMappableResources.insert(resource).second)
-		gCpuMappableResourceGeneration.fetch_add(1, std::memory_order_release);
-	ReleaseSRWLockExclusive(&gCpuMappableResourceLock);
+	D3D12_HEAP_PROPERTIES heap{};
+	D3D12_HEAP_FLAGS flags{};
+	if (FAILED(resource->GetHeapProperties(&heap, &flags)) ||
+		(heap.Type != D3D12_HEAP_TYPE_UPLOAD && heap.Type != D3D12_HEAP_TYPE_READBACK))
+		return;
+	{
+		std::lock_guard lock(gCpuMappableResourceLock);
+		gCpuMappableResources.try_emplace(resource, DX12CpuMappableResource{heap.Type == D3D12_HEAP_TYPE_UPLOAD, {}});
+	}
 	{
 		static volatile LONG registerLogCounter = 0;
 		if ((InterlockedIncrement(&registerLogCounter) & 0xFFF) == 1) {
@@ -36,66 +68,52 @@ void RegisterCpuMappableResource(ID3D12Resource *resource)
 
 void UnregisterCpuMappableResource(ID3D12Resource *resource, ID3D12Resource *canonical)
 {
-	AcquireSRWLockExclusive(&gCpuMappableResourceLock);
-	bool removed = resource && gCpuMappableResources.erase(resource) != 0;
+	std::lock_guard lock(gCpuMappableResourceLock);
+	if (resource)
+		gCpuMappableResources.erase(resource);
 	if (canonical && canonical != resource)
-		removed = gCpuMappableResources.erase(canonical) != 0 || removed;
-	if (removed)
-		gCpuMappableResourceGeneration.fetch_add(1, std::memory_order_release);
-	ReleaseSRWLockExclusive(&gCpuMappableResourceLock);
+		gCpuMappableResources.erase(canonical);
 }
 
-
-// RecordDescriptorMerged removed - dead code.  Hooks now call
-// DX12DescriptorHeapShadowUtils::RecordDescriptor directly.
-
-// Buffer Content Capture via Map/Unmap hooks
-// Like DX11: capture UPLOAD buffer data at Unmap time so Tier 1
-// (content CRC32) hashing works.  Maps are tracked per-thread.
-struct DX12ResourceMapTracking
+static void TrackResourceMap(ID3D12Resource *resource, UINT subresource, void *data)
 {
-	ID3D12Resource *resource = nullptr;
-	void *data = nullptr;
-	UINT subresource = 0;
-	UINT mapDepth = 1;
-};
+	std::lock_guard lock(gCpuMappableResourceLock);
+	auto found = gCpuMappableResources.find(resource);
+	if (found == gCpuMappableResources.end())
+		return;
 
-static thread_local std::vector<DX12ResourceMapTracking> gActiveMaps;
-
-static void TrackResourceMap(
-	ID3D12Resource *resource, UINT subresource, void *data)
-{
-	for (DX12ResourceMapTracking &active : gActiveMaps) {
-		if (active.resource == resource && active.subresource == subresource) {
+	const UINT64 thread = MappingThreadToken();
+	auto &mappings = found->second.mappings;
+	for (auto &active : mappings) {
+		if (active.thread == thread && active.subresource == subresource) {
 			active.data = data;
 			if (active.mapDepth != UINT_MAX)
 				++active.mapDepth;
 			return;
 		}
 	}
-	DX12ResourceMapTracking active;
-	active.resource = resource;
-	active.data = data;
-	active.subresource = subresource;
-	gActiveMaps.push_back(active);
+	mappings.push_back({thread, subresource, 1, data});
 }
 
-static bool TakeResourceMap(
-	ID3D12Resource *resource, UINT subresource, DX12ResourceMapTracking *mapping)
+static void *TakeResourceMap(ID3D12Resource *resource, UINT subresource, bool &upload)
 {
-	if (!mapping)
-		return false;
-	for (auto it = gActiveMaps.begin(); it != gActiveMaps.end(); ++it) {
-		if (it->resource != resource || it->subresource != subresource)
+	std::lock_guard lock(gCpuMappableResourceLock);
+	auto found = gCpuMappableResources.find(resource);
+	if (found == gCpuMappableResources.end())
+		return nullptr;
+
+	const UINT64 thread = MappingThreadToken();
+	auto &mappings = found->second.mappings;
+	for (auto it = mappings.begin(); it != mappings.end(); ++it) {
+		if (it->thread != thread || it->subresource != subresource)
 			continue;
-		*mapping = *it;
-		if (it->mapDepth > 1)
-			--it->mapDepth;
-		else
-			gActiveMaps.erase(it);
-		return mapping->data != nullptr;
+		upload = found->second.upload;
+		void *data = it->data;
+		if (--it->mapDepth == 0)
+			mappings.erase(it);
+		return data;
 	}
-	return false;
+	return nullptr;
 }
 
 // Content capture must not read driver-synchronized (CUDA/DLSS-shared)
@@ -152,60 +170,13 @@ static bool CaptureAllowedForCaller(const void *caller)
 	return allowed;
 }
 
-struct DX12CpuMappableLookupCache
-{
-	ID3D12Resource *resource = nullptr;
-	UINT64 generation = 0;
-	bool eligible = false;
-	bool isUpload = false;
-};
-
-static thread_local DX12CpuMappableLookupCache gCpuMappableLookupCache;
-
-static bool IsCpuMappableTrackedResource(ID3D12Resource *resource)
-{
-	const UINT64 generation =
-		gCpuMappableResourceGeneration.load(std::memory_order_acquire);
-	if (gCpuMappableLookupCache.resource == resource &&
-		gCpuMappableLookupCache.generation == generation) {
-		return gCpuMappableLookupCache.eligible;
-	}
-
-	AcquireSRWLockShared(&gCpuMappableResourceLock);
-	const bool eligible = gCpuMappableResources.find(resource) != gCpuMappableResources.end();
-	const UINT64 resolvedGeneration =
-		gCpuMappableResourceGeneration.load(std::memory_order_relaxed);
-	ReleaseSRWLockShared(&gCpuMappableResourceLock);
-	gCpuMappableLookupCache.resource = resource;
-	gCpuMappableLookupCache.generation = resolvedGeneration;
-	gCpuMappableLookupCache.eligible = eligible;
-	bool isUpload = false;
-	if (eligible) {
-		D3D12_HEAP_PROPERTIES heapProps = {};
-		D3D12_HEAP_FLAGS heapFlags = {};
-		if (SUCCEEDED(resource->GetHeapProperties(&heapProps, &heapFlags)))
-			isUpload = heapProps.Type == D3D12_HEAP_TYPE_UPLOAD;
-	}
-	gCpuMappableLookupCache.isUpload = isUpload;
-	return eligible;
-}
-
-// Upload-heap check for the async capture path. Reuses the TLS lookup cache
-// populated by IsCpuMappableTrackedResource so the capture path pays at most
-// one cached load beyond the eligibility check.
-static bool IsCpuMappableUploadResource(ID3D12Resource *resource)
-{
-	if (!IsCpuMappableTrackedResource(resource))
-		return false;
-	return gCpuMappableLookupCache.isUpload;
-}
-
 static void CaptureResourceMapWrites(
 	ID3D12Resource *resource, UINT subresource,
 	const D3D12_RANGE *writtenRange, UINT64 resourceWidth, const void *caller)
 {
-	DX12ResourceMapTracking mapping;
-	if (!TakeResourceMap(resource, subresource, &mapping))
+	bool upload = false;
+	const void *mapped = TakeResourceMap(resource, subresource, upload);
+	if (!mapped)
 		return;
 	// A null range means the whole subresource may have changed. An empty
 	// range explicitly means no CPU writes and must not update generations.
@@ -238,7 +209,7 @@ static void CaptureResourceMapWrites(
 	}
 	// CPU upload memory may be overwritten immediately after Unmap. Capture
 	// the caller-owned written range while this mapping is still valid.
-	if (!IsCpuMappableUploadResource(resource)) {
+	if (!upload) {
 		static volatile LONG captureSkipLogCounter = 0;
 		if ((InterlockedIncrement(&captureSkipLogCounter) & 0xFF) == 1) {
 			DX12_LOG("DX12BufferCaptureSkip",
@@ -250,7 +221,7 @@ static void CaptureResourceMapWrites(
 		return;
 	}
 	if (offset <= resourceWidth && bytes <= resourceWidth - offset) {
-		const auto *data = static_cast<const uint8_t *>(mapping.data) + offset;
+		const auto *data = static_cast<const uint8_t *>(mapped) + offset;
 		if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
 			DX12Mcp::Record(DX12Mcp::Operation::UploadSample, nullptr, resource,
 				nullptr, offset, 0, bytes, subresource, 0, 0, data);
@@ -274,7 +245,7 @@ HRESULT DX12ResourceTrackerHookRuntime::WrappedResourceMap(
 	}
 	{
 		DX12_PROF_CREATE_SCOPE(ResourceMapHook, Record);
-		if (SUCCEEDED(hr) && data && *data && IsCpuMappableTrackedResource(resource)) {
+		if (SUCCEEDED(hr) && data && *data) {
 			TrackResourceMap(resource, subresource, *data);
 		}
 	}
@@ -316,15 +287,6 @@ void DX12ResourceTrackerHookRuntime::InstallMapUnmapHooks(ID3D12Resource *resour
 	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
 		return;
 
-	// Only hook UPLOAD/READBACK buffers (CPU-accessible)
-	D3D12_HEAP_PROPERTIES heapProps = {};
-	D3D12_HEAP_FLAGS heapFlags = {};
-	HRESULT hr = resource->GetHeapProperties(&heapProps, &heapFlags);
-	if (FAILED(hr))
-		return;
-	if (heapProps.Type != D3D12_HEAP_TYPE_UPLOAD &&
-	    heapProps.Type != D3D12_HEAP_TYPE_READBACK)
-		return;
 	RegisterCpuMappableResource(resource);
 
 	// Wrapper-only mode: ResourceWrapper::Map/Unmap perform the same capture via
