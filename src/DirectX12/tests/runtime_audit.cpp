@@ -7650,7 +7650,16 @@ void TestInheritedSrvArray(ID3D12Device *device, ID3D12Device *wrapped, const st
 		std::array<Vector, 2> values{};
 		memcpy(values.data(), mapped, sizeof(values));
 		readback->Unmap(0, &noWrite);
-		Require(values[0] == expected && values[1] == Vector{1, 2, 3, gameW}, "read the latest game SRVs and restore the original game table after F10");
+		const Vector expectedGame{1, 2, 3, gameW};
+		if (values[0] != expected || values[1] != expectedGame) {
+			const auto report = [](const char *name, const Vector &got, const Vector &wanted) {
+				std::fprintf(stderr, "%s read [%g, %g, %g, %g], expected [%g, %g, %g, %g]\n",
+					name, got[0], got[1], got[2], got[3], wanted[0], wanted[1], wanted[2], wanted[3]);
+			};
+			report("Inherited SRV array", values[0], expected);
+			report("Restored game table", values[1], expectedGame);
+		}
+		Require(values[0] == expected && values[1] == expectedGame, "read the latest game SRVs and restore the original game table after F10");
 	};
 	// First populate the volatile sampler after Close and F10.
 	const auto samplerSlot = samplerHeap->GetCPUDescriptorHandleForHeapStart();
@@ -11548,6 +11557,7 @@ int main(int argc, char **argv)
 		const bool hardwareSkin = argc == 3 && !strcmp(argv[1], "--recorded-skin-fixture-hardware");
 		const bool hardwareGpuPalette = argc == 2 && !strcmp(argv[1], "--gpu-native-palette-uploads-hardware");
 		const bool hardwareTypedIb = argc == 2 && !strcmp(argv[1], "--gpu-index-gate-typed-hardware");
+		const bool hardwareCompute = argc == 2 && !strcmp(argv[1], "--custom-compute-commands-hardware");
 		const bool hardwareParallelUpload = argc == 2 && !strcmp(argv[1], "--parallel-texture-upload-hardware");
 		if (textureCopies && argc == 3 && !strcmp(argv[2], "--hardware")) {
 			DXGI_ADAPTER_DESC1 desc{};
@@ -11558,7 +11568,7 @@ int main(int argc, char **argv)
 					break;
 			}
 			printf("Texture copy adapter: %ls\n", desc.Description);
-		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareParallelUpload ||
+		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareCompute || hardwareParallelUpload ||
 			hardwareDescriptors || barrierProfile) {
 			ComPtr<IDXGIFactory6> adapterFactory;
 			Check(factory.As(&adapterFactory));
@@ -11716,7 +11726,7 @@ int main(int argc, char **argv)
 			});
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
-		if (argc == 2 && !strcmp(argv[1], "--custom-compute-commands")) {
+		if (hardwareCompute || (argc == 2 && !strcmp(argv[1], "--custom-compute-commands"))) {
 			TestCustomComputeCommands(device.Get());
 			puts("PASS DX12 custom compute commands");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
