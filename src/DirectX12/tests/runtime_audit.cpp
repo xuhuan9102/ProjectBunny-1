@@ -2399,6 +2399,7 @@ void TestBarrierGroups(ID3D12Device *device)
 #include "analysis_resource_lifetime.inc"
 #include "barrier_recording_profile.inc"
 #include "resource_map_lifetime.inc"
+#include "static_buffer_upload.inc"
 
 void TestFrameAnalysisCaptureDefaults()
 {
@@ -11559,6 +11560,7 @@ int main(int argc, char **argv)
 		const bool hardwareGpuPalette = argc == 2 && !strcmp(argv[1], "--gpu-native-palette-uploads-hardware");
 		const bool hardwareTypedIb = argc == 2 && !strcmp(argv[1], "--gpu-index-gate-typed-hardware");
 		const bool hardwareCompute = argc == 2 && !strcmp(argv[1], "--custom-compute-commands-hardware");
+		const bool hardwareLocal = argc == 2 && !strcmp(argv[1], "--static-buffer-upload-hardware");
 		const bool hardwareParallelUpload = argc == 2 && !strcmp(argv[1], "--parallel-texture-upload-hardware");
 		if (textureCopies && argc == 3 && !strcmp(argv[2], "--hardware")) {
 			DXGI_ADAPTER_DESC1 desc{};
@@ -11569,7 +11571,7 @@ int main(int argc, char **argv)
 					break;
 			}
 			printf("Texture copy adapter: %ls\n", desc.Description);
-		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareCompute || hardwareParallelUpload ||
+		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareCompute || hardwareLocal || hardwareParallelUpload ||
 			hardwareDescriptors || barrierProfile) {
 			ComPtr<IDXGIFactory6> adapterFactory;
 			Check(factory.As(&adapterFactory));
@@ -11590,6 +11592,10 @@ int main(int argc, char **argv)
 		if (hardwareParallelUpload || (argc == 2 && !strcmp(argv[1], "--parallel-texture-upload"))) {
 			for (const unsigned workers : {1u, 2u, 4u, 4u, 2u, 1u})
 				TestParallelTextureUpload(device.Get(), workers);
+			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (hardwareLocal || (argc == 2 && !strcmp(argv[1], "--static-buffer-upload"))) {
+			TestStaticBufferUpload(device.Get(), hardwareLocal);
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
 		if (argc == 2 && !strcmp(argv[1], "--resource-map-lifetime")) {

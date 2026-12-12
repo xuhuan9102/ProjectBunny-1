@@ -9,6 +9,7 @@
 #include <atomic>
 #include <future>
 #include <mutex>
+#include <dxgi1_4.h>
 
 
 // Exported upload-channel state for the ExecuteCommandLists wrapper: the game
@@ -42,8 +43,9 @@ void DX12UploadChannelWaitOnQueue(ID3D12CommandQueue *queue)
 	if (hasPending && pendingValue &&
 	    DX12DdsTextureLoadUtils::s_uploadFence &&
 	    DX12DdsTextureLoadUtils::s_uploadDevice == deviceIdentity) {
-		if (DX12DdsTextureLoadUtils::s_uploadFence->GetCompletedValue() >=
-		    pendingValue) {
+		const UINT64 completed = DX12DdsTextureLoadUtils::s_uploadFence->GetCompletedValue();
+		if (completed >= pendingValue) {
+			DX12DdsTextureLoadUtils::CollectBufferUploadsLocked(completed);
 			// Upload landed; stop paying the Wait on later submits.
 			DX12DdsTextureLoadUtils::s_uploadHasPending.store(
 				false, std::memory_order_release);
@@ -152,6 +154,43 @@ DX12LoadedResourceMap DX12PrepareModResources(ID3D12Device *device, const Bunny:
 }
 
 
+// Only file-backed inputs on discrete single-node devices need a second copy.
+// Query the process's local memory budget at load time, outside draw hooks.
+static Microsoft::WRL::ComPtr<ID3D12Resource> TryLocalBuffer(
+	ID3D12Device *device, ID3D12Resource *upload, const D3D12_RESOURCE_DESC &desc)
+{
+	using Microsoft::WRL::ComPtr;
+	D3D12_FEATURE_DATA_ARCHITECTURE arch{};
+	if (device->GetNodeCount() != 1 ||
+		FAILED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch))) || arch.UMA)
+		return {};
+	ComPtr<IDXGIFactory4> factory;
+	ComPtr<IDXGIAdapter3> adapter;
+	if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+		FAILED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))))
+		return {};
+
+	const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc);
+	DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+	ComPtr<ID3D12Resource> local;
+	{
+		// Serialize the budget check and allocation across preload workers.
+		static std::mutex allocationLock;
+		std::lock_guard lock(allocationLock);
+		if (FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)) ||
+			!DX12LocalBufferFitsBudget(memory.Budget, memory.CurrentUsage, allocation.SizeInBytes))
+			return {};
+		D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+		heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+		if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&local))))
+			return {};
+	}
+	if (!DX12DdsTextureLoadUtils::ExecuteBufferUpload(device, local.Get(), upload, desc.Width))
+		return {};
+	return local;
+}
+
 void BuildLoadedBufferResource(
 	ID3D12Device *device,
 	const std::wstring &name,
@@ -254,6 +293,12 @@ void BuildLoadedBufferResource(
 	}
 
 	result->resource.resource = resource;
+	if (config.gpuLocal && !config.filename.empty() && !config.recordingComputeResource &&
+		!MigotoIniCommandListUtils::StartsWithI(config.type, L"RW")) {
+		result->resource.gpuLocalBuffer = TryLocalBuffer(device, resource, desc);
+		DX12_LOG("DX12BufferPlacement", "section=%S,bytes=%llu,local=%u",
+			config.section.c_str(), byteWidth, result->resource.gpuLocalBuffer ? 1u : 0u);
+	}
 	result->resource.byteWidth = byteWidth;
 	result->resource.stride = layout.stride;
 	result->resource.structureStride = layout.structureStride;
@@ -511,7 +556,7 @@ bool EnsureResourceSrvLocked(
 		if (view) {
 			view->cpu = resource->srvCpu;
 			view->heap = resource->srvHeap;
-			view->resource = resource->srvResource ? resource->srvResource : resource->resource;
+			view->resource = resource->srvResource ? resource->srvResource : resource->ReadOnlyGpuBuffer();
 		}
 		return true;
 	};
@@ -555,7 +600,7 @@ bool EnsureResourceSrvLocked(
 		return false;
 	}
 
-	ID3D12Resource *srvBacking = resource->resource;
+	ID3D12Resource *srvBacking = resource->ReadOnlyGpuBuffer();
 	if (srvByteWidth > resource->byteWidth) {
 		D3D12_HEAP_PROPERTIES heapProps = {};
 		heapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -983,9 +1028,8 @@ struct DX12StaticIaResolvedView
 // Bind-time static IA replacement (plan step 3.2). Resolves the mod buffer
 // for a bound IB/VB whose content hash matches an unconditional static
 // geometry override, and builds the replacement view exactly the way the
-// draw-time AppendResourceViewsForCommandList path does. The mod buffers
-// are UPLOAD-heap resources in GENERIC_READ state (see
-// EnsureLoadedResourceForPreSkin), so no barrier is required before binding.
+// draw-time AppendResourceViewsForCommandList path does. Both the upload
+// allocation and its optional device-local copy are in GENERIC_READ.
 // Returns false when the hash has no static replacement or the mod resource
 // failed to load; the caller then binds the original view unchanged.
 bool DX12ResolveStaticIaReplacement(
@@ -1093,7 +1137,7 @@ bool DX12ResolveStaticIaReplacement(
 		return cacheAndReturn(false);
 
 	resolvedView.resolved = true;
-	resolvedView.gpuVa = resource->resource->GetGPUVirtualAddress();
+	resolvedView.gpuVa = resource->ReadOnlyGpuBuffer()->GetGPUVirtualAddress();
 	resolvedView.byteWidth = byteWidth;
 	resolvedView.stride = resource->stride;
 	resolvedView.format = resource->format;
@@ -1316,6 +1360,7 @@ void ReleaseLoadedResourceObjects(DX12LoadedResource *resource)
 {
 	if (!resource)
 		return;
+	resource->gpuLocalBuffer.Reset();
 	if (resource->resource) {
 		resource->resource->Release();
 		resource->resource = nullptr;

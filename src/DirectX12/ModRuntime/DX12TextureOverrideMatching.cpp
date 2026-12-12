@@ -2406,7 +2406,7 @@ bool BuildResolvedDescriptorBindingsForResourceOverride(
 	if (target.kind == Bunny::CommandListTargetKind::ShaderResource) {
 		if (!EnsureResourceSrvLocked(device, resource.Get(), stride, 0, viewFormat))
 			return false;
-		bindingResource = resource->srvResource ? resource->srvResource : resource->resource;
+		bindingResource = resource->srvResource ? resource->srvResource : resource->ReadOnlyGpuBuffer();
 		viewBytes = resource->srvByteWidth ? resource->srvByteWidth : resource->byteWidth;
 		stride = resource->srvStride;
 		cpuHandle = resource->srvCpu.ptr;

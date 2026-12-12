@@ -790,16 +790,16 @@ bool ResolveBuffer(ID3D12Device *device, ID3D12GraphicsCommandList *list,
 	if (!SetView(resolved, binding, layout, resource->byteWidth))
 		return false;
 	if (binding.raw) {
-		resolved.resource = resource->resource;
+		resolved.resource = resource->ReadOnlyGpuBuffer();
 		resolved.stablePredicateInput = !resource->path.empty();
 		return true;
 	}
 	if (!EnsureResourceSrvLocked(device, resource.Get(), layout.stride, 0, layout.format))
 		return false;
-	resolved.resource = resource->srvResource ? resource->srvResource : resource->resource;
+	resolved.resource = resource->srvResource ? resource->srvResource : resource->ReadOnlyGpuBuffer();
 	resolved.descriptorHeap = resource->srvHeap;
 	resolved.cpu = resource->srvCpu;
-	resolved.stablePredicateInput = !resource->path.empty() && resolved.resource.Get() == resource->resource;
+	resolved.stablePredicateInput = !resource->path.empty() && resolved.resource.Get() == resource->ReadOnlyGpuBuffer();
 	return true;
 }
 

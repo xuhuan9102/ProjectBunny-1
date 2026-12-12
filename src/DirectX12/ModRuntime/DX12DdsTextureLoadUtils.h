@@ -106,6 +106,8 @@ public:
 		bool recording = false;    // reserved by one CPU producer
 		ID3D12Resource *unfencedTexture = nullptr;
 		ID3D12Resource *unfencedUpload = nullptr;
+		Microsoft::WRL::ComPtr<ID3D12Resource> pendingBuffer;
+		Microsoft::WRL::ComPtr<ID3D12Resource> pendingSource;
 
 		void ReleaseUnfencedResources()
 		{
@@ -283,6 +285,16 @@ public:
 		ReleaseSRWLockExclusive(&s_uploadLock);
 	}
 
+	static void CollectBufferUploadsLocked(UINT64 completed)
+	{
+		for (auto &slot : s_uploadSlots) {
+			if (!slot.recording && slot.busyUntilFence <= completed) {
+				slot.pendingBuffer.Reset();
+				slot.pendingSource.Reset();
+			}
+		}
+	}
+
 	static bool ExecuteTextureUpload(
 		ID3D12Device *device,
 		ID3D12Resource *texture,
@@ -290,7 +302,20 @@ public:
 		UINT subresourceCount,
 		const std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> &layouts)
 	{
-		if (!device || !texture || !upload || subresourceCount == 0) {
+		return subresourceCount && layouts.size() >= subresourceCount &&
+			ExecuteUpload(device, texture, upload, subresourceCount, layouts, 0);
+	}
+
+	static bool ExecuteBufferUpload(ID3D12Device *device, ID3D12Resource *buffer,
+		ID3D12Resource *source, UINT64 bytes)
+	{
+		return bytes && ExecuteUpload(device, buffer, source, 0, {}, bytes);
+	}
+
+	static bool ExecuteUpload(ID3D12Device *device, ID3D12Resource *texture, ID3D12Resource *upload,
+		UINT subresourceCount, const std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> &layouts, UINT64 bufferBytes)
+	{
+		if (!device || !texture || !upload) {
 			DX12_LOG_FLUSH("DX12TextureUpload",
 				"stage=invalid_args,device=%d,texture=%d,upload=%d,subresources=%u",
 				device != nullptr, texture != nullptr, upload != nullptr,
@@ -330,6 +355,7 @@ public:
 			UINT64 oldestValue = UINT64_MAX;
 			bool hasRecording = false;
 			const UINT64 completedValue = s_uploadFence->GetCompletedValue();
+			CollectBufferUploadsLocked(completedValue);
 			if (completedValue == UINT64_MAX) {
 				for (auto &slot : s_uploadSlots)
 					slot.ReleaseUnfencedResources();
@@ -424,6 +450,8 @@ public:
 				return false;
 			}
 		}
+		if (bufferBytes)
+			slot.list->CopyBufferRegion(texture, 0, upload, 0, bufferBytes);
 		for (UINT index = 0; index < subresourceCount; ++index) {
 			D3D12_TEXTURE_COPY_LOCATION dst = {};
 			dst.pResource = texture;
@@ -440,7 +468,7 @@ public:
 		barrier.Transition.pResource = texture;
 		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 		barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-		barrier.Transition.StateAfter = DX12ModTextureReadState;
+		barrier.Transition.StateAfter = bufferBytes ? D3D12_RESOURCE_STATE_GENERIC_READ : DX12ModTextureReadState;
 		slot.list->ResourceBarrier(1, &barrier);
 		const HRESULT closeHr = slot.list->Close();
 		if (FAILED(closeHr)) {
@@ -475,6 +503,12 @@ public:
 		DX12InternalReplayState::Leave();
 		t_uploadSubmitInLock = false;
 		const bool submitted = FinishUploadLocked(slot, texture, upload, fenceValue, signalHr);
+		if (submitted && bufferBytes) {
+			// A concurrent reload can discard a freshly built resource before
+			// its first draw. Hold both ends until this channel fence completes.
+			slot.pendingBuffer = texture;
+			slot.pendingSource = upload;
+		}
 		slot.recording = false;
 		WakeAllConditionVariable(&s_uploadRecordingChanged);
 		ReleaseSRWLockExclusive(&s_uploadLock);

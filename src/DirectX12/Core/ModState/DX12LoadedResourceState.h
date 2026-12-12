@@ -28,10 +28,25 @@ struct DX12BufferProperties
 	UINT structureStride = 0;
 };
 
+inline constexpr bool DX12LocalBufferFitsBudget(UINT64 budget, UINT64 usage, UINT64 allocation)
+{
+	const UINT64 reserve = (std::max)(UINT64{256} << 20, budget / 10);
+	return allocation && usage < budget && reserve < budget - usage &&
+		allocation <= budget - usage - reserve;
+}
+
 class DX12LoadedResource
 {
 public:
 	ID3D12Resource *resource = nullptr;
+	// File-backed buffers retain their CPU-readable upload allocation for
+	// Store, padded views and copies. Only immutable GPU reads use this copy.
+	Microsoft::WRL::ComPtr<ID3D12Resource> gpuLocalBuffer;
+	ID3D12Resource *ReadOnlyGpuBuffer() const
+	{
+		return gpuLocalBuffer ? gpuLocalBuffer.Get() : resource;
+	}
+
 	ID3D12Resource *uavResource = nullptr;
 	ID3D12Resource *srvResource = nullptr;
 	ID3D12Resource *drawSrvTextureResource = nullptr;

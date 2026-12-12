@@ -139,6 +139,7 @@ std::string ModResources(unsigned offset)
 		return "{\"name\":" + Quote(resource.section) + ",\"type\":" + Quote(resource.type) +
 			",\"format\":" + Quote(resource.format) + ",\"stride\":" + std::to_string(resource.stride) +
 			",\"resource\":" + Pointer(loaded ? loaded->resource : nullptr) +
+			",\"gpu_local\":" + (loaded && loaded->gpuLocalBuffer ? "true" : "false") +
 			",\"bytes\":" + std::to_string(loaded ? loaded->byteWidth : resource.byteWidth) + "}";
 	});
 }

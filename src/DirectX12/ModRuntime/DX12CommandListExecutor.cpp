@@ -1330,7 +1330,9 @@ static ID3D12Resource *SelectIaAllocation(const DX12LoadedResource &resource)
 {
 	if (resource.srvResource && resource.srvByteWidth > resource.byteWidth)
 		return resource.srvResource;
-	return resource.resource;
+	// Keep the logical upload address for IA hashes and CPU copies.
+	// Only the physical view passed to the driver selects the local copy.
+	return resource.ReadOnlyGpuBuffer();
 }
 
 void DX12CommandListExecutor::RememberIaAllocation(std::optional<unsigned> vertexSlot, const std::wstring &name, ID3D12Resource *written)

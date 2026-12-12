@@ -2844,6 +2844,7 @@ public:
 	bool recordingComputeResource = false;
 	bool publishRecordingComputeBuffer = false;
 	bool fullWriteComputeBuffer = false;
+	bool gpuLocal = false;
 };
 
 using ResourceMap = std::unordered_map<std::wstring, ResourceConfig>;
@@ -3035,6 +3036,8 @@ inline NamedFrameLimits MigotoResourceParser::ParseSections(const IniDocument &i
 				config.recordingComputeResource = scope == L"recording" || config.publishRecordingComputeBuffer;
 			} else if (key == L"compute_full_write") {
 				config.fullWriteComputeBuffer = IniDocumentText::Trim(entry.value) == L"1";
+			} else if (key == L"gpu_local" && !pool) {
+				config.gpuLocal = IniDocumentText::Trim(entry.value) == L"1";
 			} else if (&entry == array || key == L"array_size") {
 				// Retain the numeric DX12 alias and its precedence relative to array.
 				uint32_t value;
