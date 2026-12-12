@@ -69,8 +69,22 @@ struct DX12RecordingComputeTexture
 class DX12RecordingComputeResources
 {
 public:
+	struct SampledCompute
+	{
+		struct Output
+		{
+			std::shared_ptr<DX12RecordingComputeBuffer> buffer;
+			UINT64 revision;
+		};
+		LONG frame;
+		LONG renderedFrame;
+		std::map<std::wstring, Microsoft::WRL::ComPtr<ID3D12Resource>> samples;
+		std::map<std::wstring, Output> outputs;
+	};
+
 	using Key = std::pair<UINT64, std::wstring>;
 	std::map<Key, std::shared_ptr<DX12RecordingComputeBuffer>> buffers;
+	std::map<Key, SampledCompute> sampledCompute;
 	std::map<Key, std::shared_ptr<DX12RecordingComputeTexture>> textures;
 	Microsoft::WRL::ComPtr<ID3D12Resource> indirectArguments;
 	DX12GpuDrawArgumentPage drawArguments, indexedDrawArguments;
@@ -2048,6 +2062,7 @@ bool DX12SampleCustomComputeVertexBuffer(ID3D12Device *device, ID3D12GraphicsCom
 			input.resource = DX12SampleDrawVertexRows(device, list, view);
 			if (!input.resource)
 				return false;
+			input.privateVertexSample = reuse;
 			if (reuse)
 				SaveRecordingIaSample(list, key, source, input);
 		}
@@ -2349,6 +2364,64 @@ DX12RecordingComputeBuffer *DX12FindComputeVertexBuffer(ID3D12GraphicsCommandLis
 	return buffer ? buffer->get() : nullptr;
 }
 
+// Only explicitly opted-in, deterministic command lists may reuse their outputs.
+// Private stream copies have a unique allocation for the lifetime of this
+// recording. A write or alias invalidates the sample before the next lookup.
+bool DX12ReuseSampledCompute(ID3D12GraphicsCommandList *list, const std::wstring &section,
+	DX12CustomComputeSession &session)
+{
+	auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+	if (!runtime || !runtime->recordingComputeResources)
+		return false;
+	auto &cache = runtime->recordingComputeResources->sampledCompute;
+	const auto entry = cache.find({DX12ModGetReloadGenerationFast(), section});
+	if (entry == cache.end())
+		return false;
+	const auto &saved = entry->second;
+	if (saved.frame != DX12RuntimeState::GetPresentCount() ||
+		saved.renderedFrame != DX12RuntimeState::GetRenderedFrameCount() ||
+		saved.samples.size() != session.snapshots.size())
+		return false;
+	for (const auto &[name, input] : session.snapshots) {
+		const auto sample = saved.samples.find(name);
+		if (!input.privateVertexSample || sample == saved.samples.end() || sample->second != input.resource)
+			return false;
+	}
+	for (const auto &[name, output] : saved.outputs)
+		if (output.buffer->writeRevision != output.revision)
+			return false;
+	for (const auto &[name, output] : saved.outputs)
+		session.writtenBuffers.emplace(name, output.buffer);
+	DX12_PROF_COUNT("Rm.SampledComputeReused");
+	return true;
+}
+
+void DX12RememberSampledCompute(ID3D12GraphicsCommandList *list, const std::wstring &section,
+	const DX12CustomComputeSession &session)
+{
+	if (session.snapshots.empty() || session.writtenBuffers.empty() ||
+		!session.writtenTextures.empty() || session.parametersWritten)
+		return;
+	auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
+	if (!runtime || !runtime->recordingComputeResources)
+		return;
+	DX12RecordingComputeResources::SampledCompute saved;
+	saved.frame = DX12RuntimeState::GetPresentCount();
+	saved.renderedFrame = DX12RuntimeState::GetRenderedFrameCount();
+	for (const auto &[name, input] : session.snapshots) {
+		if (!input.privateVertexSample || !input.resource)
+			return;
+		saved.samples.emplace(name, input.resource);
+	}
+	for (const auto &[name, buffer] : session.writtenBuffers) {
+		if (!buffer || !buffer->publishToLaterDraws || !buffer->writeRevision)
+			return;
+		saved.outputs.emplace(name, DX12RecordingComputeResources::SampledCompute::Output{buffer, buffer->writeRevision});
+	}
+	runtime->recordingComputeResources->sampledCompute.insert_or_assign(
+		DX12RecordingComputeResources::Key{DX12ModGetReloadGenerationFast(), section}, std::move(saved));
+}
+
 DX12GpuDrawGate DX12CaptureGpuDrawGate(ID3D12GraphicsCommandList *commandList,
 	DX12CustomComputeSession &session, const std::wstring &name)
 {
@@ -2379,7 +2452,7 @@ DX12GpuDrawGate DX12CaptureGpuDrawGate(ID3D12GraphicsCommandList *commandList,
 	}
 	Retain(list, session, written->view.resource.Get());
 	Retain(list, session, captured.arguments.Get());
-	if (written->predicate && written->predicate->outputRevision == written->writeRevision) {
+	if (written->publishToLaterDraws || (written->predicate && written->predicate->outputRevision == written->writeRevision)) {
 		written->capturedPredicate = captured.arguments;
 		written->capturedPredicateOffset = captured.offset;
 	}

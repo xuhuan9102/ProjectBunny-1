@@ -213,6 +213,31 @@ store = $pixel, ps-cb0, 0
 
 `compute_memoize_predicate = 1` 用于只读取显式缓冲区 SRV、完整写入一个四字 `R32_UINT` 录制缓冲的确定性计算着色器。相同命令列表内，派发规格和输入视图的内容版本相同，可以复用先前的门控结果。普通游戏绑定、未知版本的借用缓冲和间接派发继续执行原派发路径。不同的门控规则可给各自的结果命名，以免一次写入覆盖另一规则的缓存。
 
+### 在多次绘制中复用顶点采样计算
+
+绘制覆盖的 pre 阶段可以用 `run_on_sample_change = CommandList名称` 调用确定性的计算子列表。先用 `sample vbN 行数 reuse` 取样，再调用子列表。子列表要把结果写入 `compute_scope = command_list` 缓冲，并用 `compute_dispatch_succeeded` 检查每一步是否成功。
+
+```ini
+[CommandListUpdate]
+ResourceSample = sample vb0 8 reuse
+if ResourceSample->size == 320
+    run_on_sample_change = CommandListCompute
+    if compute_dispatch_succeeded
+        gpu_draw_gate = ResourceDecision
+    endif
+endif
+
+[CommandListCompute]
+run = CustomShaderSelect
+if compute_dispatch_succeeded
+    run = CustomShaderSkin
+endif
+```
+
+该声明要求同一录制期间，除取样内容外的所有输入保持稳定，包括共享缓冲、着色器常量和派发参数。子列表只能产生可复用的计算结果。包含全局变量更新、计数器、限次命令、资源别名变更或其他逐次副作用的列表应继续用 `run`。
+
+当前帧内，同一原生命令列表再次调用时，若所有私有顶点采样与上次成功执行时一致，且输出没有再次写入，后续命令可直接读取已记录的结果。借用的原生视图、重新取样、输出改写、重置和 F10 重载会重新走计算路径。TIMING 计数器 `SampledComputeReused` 记录复用次数。
+
 ```ini
 [CommandListPrepare]
 clear = ResourceFloatPairs 0.5 1

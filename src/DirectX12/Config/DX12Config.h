@@ -665,6 +665,7 @@ public:
 	bool preserveIaOnNull = false;
 	bool beforeOriginalDraw = false;
 	bool batchDraws = false;
+	bool runOnSampleChange = false;
 	std::shared_ptr<const PreparedResourceReference> preparedResourceReference;
 	// Literal arguments stay in args. Only script-valued operands need VM work at draw time.
 	std::vector<std::pair<uint32_t, std::wstring>> drawExpressions;
@@ -1406,9 +1407,10 @@ inline bool MigotoCommandListParser::ParseActionFromEntry(
 	}
 	if (key.rfind(L"vb", 0) == 0 && key.find(L"->") != std::wstring::npos)
 		return ParseInputLayoutCommand(key, value, action);
-	if (key == L"run" || key == L"run_direct_draw_batch") {
+	if (key == L"run" || key == L"run_direct_draw_batch" || key == L"run_on_sample_change") {
 		action->kind = CommandListActionKind::Run;
-		action->batchDraws = key != L"run";
+		action->batchDraws = key == L"run_direct_draw_batch";
+		action->runOnSampleChange = key == L"run_on_sample_change";
 		action->commandList = value;
 		return !action->commandList.empty();
 	}

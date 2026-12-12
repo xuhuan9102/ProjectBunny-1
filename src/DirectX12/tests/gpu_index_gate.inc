@@ -431,6 +431,97 @@ void TestGpuIndexGate(ID3D12Device *device, bool typed = false)
 		results->Unmap(0, &noWrite);
 		std::filesystem::remove(dir / L"memo.cso");
 	}
+	if (typed) {
+		const auto selector = compile("struct Vertex { float3 p; float3 n; float4 t; };"
+			"StructuredBuffer<Vertex> src:register(t0); RWStructuredBuffer<uint> control:register(u0);"
+			"[numthreads(1,1,1)] void main(){ control[0]=asuint(src[0].p.x); control[1]=0;"
+			" control[2]=2; control[3]=1; control[4]=1; }", "cs_5_0");
+		const auto consumer = compile("StructuredBuffer<uint> control:register(t0); RWStructuredBuffer<uint> result:register(u0);"
+			"[numthreads(1,1,1)] void main(uint3 id:SV_DispatchThreadID){result[id.x]=control[0]+id.x;}", "cs_5_0");
+		const auto saveShader = [&](const wchar_t *name, ID3DBlob *code) {
+			std::ofstream file(dir / name, std::ios::binary);
+			file.write(static_cast<const char *>(code->GetBufferPointer()), code->GetBufferSize());
+			Require(file.good(), "write the sampled compute test shader");
+		};
+		saveShader(L"selector.cso", selector.Get());
+		saveShader(L"consumer.cso", consumer.Get());
+		std::ofstream(ini) << "[ShaderOverrideSample]\nhash=" << std::hex << shaders.vs << "\nrun=CommandListDraw\n"
+			"[ResourceInput]\ntype=StructuredBuffer\nstride=40\n"
+			"[ResourceControl]\ntype=RWStructuredBuffer\nstride=4\narray=5\ncompute_scope=command_list\n"
+			"[ResourceOutput]\ntype=RWStructuredBuffer\nstride=4\narray=2\ncompute_scope=command_list\n"
+			"[CustomShaderSelect]\ncs=selector.cso\ncs-t0=ResourceInput\ncs-u0=ResourceControl\ndispatch=1,1,1\n"
+			"[CustomShaderConsume]\ncs=consumer.cso\ncs-t0=ResourceControl\ncs-u0=ResourceOutput\n"
+			"dispatchindirect=ResourceControl,8\n"
+			"[CommandListCompute]\nrun=CustomShaderSelect\nif compute_dispatch_succeeded\nrun=CustomShaderConsume\nendif\n"
+			"[CommandListDraw]\nResourceInput=sample vb0 1 reuse\nrun_on_sample_change=CommandListCompute\n"
+			"gpu_draw_gate=ResourceControl\n";
+		Require(DX12ModRuntimeReload(DX12ModLoadReason::UserReload, ini.c_str()), "reload sampled compute commands");
+		DX12ModRefreshRuntimeStateAfterReload();
+		List sample(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = sample.list.Get();
+		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));
+		// Address-aligned but not stride-aligned: this path needs a private sample.
+		const auto vertices = Buffer(wrapped.Get(), D3D12_HEAP_TYPE_DEFAULT, 56);
+		const D3D12_VERTEX_BUFFER_VIEW view{vertices->GetGPUVirtualAddress() + 16, 40, 40};
+		std::array<UINT, 14> input{};
+		input[4] = 37;
+		const auto vertexData = upload(input.data(), sizeof(input));
+		list->CopyBufferRegion(vertices.Get(), 0, vertexData.Get(), 0, sizeof(input));
+		D3D12_RESOURCE_BARRIER ready{};
+		ready.Transition = {vertices.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+			D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_COPY_SOURCE};
+		list->ResourceBarrier(1, &ready);
+		list->SetPipelineState(pso.Get());
+		list->SetGraphicsRootSignature(root.Get());
+		list->SetComputeRootSignature(root.Get());
+		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		list->IASetVertexBuffers(0, 1, &view);
+		const auto draw = [&]() {
+			DX12ModIaReplacement replacement;
+			DX12CommandListExecutor executor(device, native, {}, {}, &replacement);
+			executor.RunCommandListLinks(Bunny::CommandListLinks{{}, {L"CommandListDraw"}, {}}, false);
+			Require(replacement.gpuDrawGate && replacement.gpuDrawGate->buffer, "capture the sampled draw predicate");
+			const auto *output = DX12FindWrittenComputeBuffer(executor.mComputeSession.get(), L"ResourceOutput");
+			Require(output && output->view.resource, "the draw sees the indirect output even on a cache hit");
+			return *replacement.gpuDrawGate;
+		};
+		const auto first = draw();
+		const auto second = draw();
+		Require(first.buffer == second.buffer && first.offset == second.offset, "matching vertex samples reuse the same predicate");
+		const auto *control = DX12FindComputeVertexBuffer(native, nullptr, L"ResourceControl");
+		Require(control && control->writeRevision == 1, "the second pass reuses computed outputs");
+		std::swap(ready.Transition.StateBefore, ready.Transition.StateAfter);
+		list->ResourceBarrier(1, &ready);
+		input[4] = 49;
+		const auto changedData = upload(input.data(), sizeof(input));
+		list->CopyBufferRegion(vertices.Get(), 0, changedData.Get(), 0, sizeof(input));
+		std::swap(ready.Transition.StateBefore, ready.Transition.StateAfter);
+		list->ResourceBarrier(1, &ready);
+		const auto changed = draw();
+		Require(control->writeRevision == 2 && (first.buffer != changed.buffer || first.offset != changed.offset),
+			"a copy to the same vertex address requires fresh outputs and a separate predicate");
+		for (const auto *gate : {&first, &changed}) {
+			auto *resource = DX12WrapperRuntimeUtils::UnwrapResource(gate->buffer.Get());
+			D3D12_RESOURCE_BARRIER barrier{};
+			barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COPY_SOURCE};
+			native->ResourceBarrier(1, &barrier);
+			native->CopyBufferRegion(results.Get(), gate == &first ? 0 : 4, resource, gate->offset, 4);
+			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+			native->ResourceBarrier(1, &barrier);
+		}
+		Check(list->Close());
+		sample.Submit(queue.Get());
+		Drain(device, queue.Get());
+		void *data = nullptr;
+		const D3D12_RANGE read{0, 8}, noWrite{};
+		Check(results->Map(0, &read, &data));
+		const auto *predicates = static_cast<const UINT *>(data);
+		Require(predicates[0] == 37 && predicates[1] == 49, "the two distinct samples retain their GPU results");
+		results->Unmap(0, &noWrite);
+		std::filesystem::remove(dir / L"selector.cso");
+		std::filesystem::remove(dir / L"consumer.cso");
+	}
 	std::filesystem::remove(ini);
 	std::filesystem::remove(dir / L"batch.cso");
 	std::filesystem::remove(dir / L"gate.cso");

@@ -659,6 +659,26 @@ public:
 	void RunLinkedDrawList(const Bunny::CommandListAction &action, const Bunny::CommandListConfig &config,
 		int depth, bool includePost, const DX12TextureOverrideMatch *thisMatch)
 	{
+		if (action.runOnSampleChange && depth <= 16 && mExecuteCommands && mReplacement && !includePost &&
+			mCommandList && mComputeSession && !mComputeSession->snapshots.empty() &&
+			mComputeSession->writtenBuffers.empty() && mComputeSession->writtenTextures.empty() &&
+			!config.frameLimit && !gResourceAliases.HasAny() && !DX12Mcp::Tracing.load(std::memory_order_relaxed) &&
+			std::find(mCommandListStack.begin(), mCommandListStack.end(), std::wstring_view(config.section)) == mCommandListStack.end()) {
+			observedDynamicCommandState = true;
+			const auto present = DX12RuntimeState::GetPresentCount();
+			const auto rendered = DX12RuntimeState::GetRenderedFrameCount();
+			if (DX12ReuseSampledCompute(mCommandList, config.section, *mComputeSession)) {
+				mVm.computeDispatchSucceeded = true;
+				MarkChanged();
+				return;
+			}
+			mVm.computeDispatchSucceeded = false;
+			RunCommandList(config, depth, includePost, thisMatch);
+			if (mVm.computeDispatchSucceeded && present == DX12RuntimeState::GetPresentCount() &&
+				rendered == DX12RuntimeState::GetRenderedFrameCount() && mReloadGeneration == DX12ModGetReloadGenerationFast())
+				DX12RememberSampledCompute(mCommandList, config.section, *mComputeSession);
+			return;
+		}
 		if (!action.batchDraws || !mReplacement || includePost) {
 			RunCommandList(config, depth, includePost, thisMatch);
 			return;

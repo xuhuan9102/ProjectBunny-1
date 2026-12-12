@@ -61,6 +61,7 @@ struct DX12ComputeBufferSnapshot
 	UINT structureStride = 0;
 	bool ownsCopy = false;
 	bool privateIndexSample = false;
+	bool privateVertexSample = false;
 };
 
 // An empty snapshot represents a null source. nullopt marks a non-usable binding.
@@ -131,6 +132,11 @@ public:
 	std::array<float, 2048> parameterValues{};
 	bool parametersWritten = false;
 };
+
+bool DX12ReuseSampledCompute(ID3D12GraphicsCommandList *list, const std::wstring &section,
+	DX12CustomComputeSession &session);
+void DX12RememberSampledCompute(ID3D12GraphicsCommandList *list, const std::wstring &section,
+	const DX12CustomComputeSession &session);
 
 struct DX12NamedDispatchOffset {
 	const std::wstring &resource;
