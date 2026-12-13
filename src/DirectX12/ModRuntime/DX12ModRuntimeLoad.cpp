@@ -9,6 +9,7 @@
 #include "bounded_path_format.h"
 #include "DX12ShaderFixIndex.h"
 #include "DX12DispatchCommandLists.h"
+#include "DX12DirectDrawSrv.h"
 #include "DX12DispatchConstantBuffer.h"
 #include "DX12InheritedComputeViews.h"
 #include "DX12FrameBufferSnapshots.h"
@@ -2460,6 +2461,7 @@ bool DX12ModRuntimeLoad(
 	discardedSrvViews.clear();
 	if (preloadResources && preloadDevice)
 		DX12PrepareResidentComputePrograms(preloadDevice, *publishedElements, loadedGeneration, iniLoad.warnings);
+	DX12ConfigureRecordedBufferPool(iniLoad.document, configPath, iniLoad.warnings);
 	bool mcpEnabled = false;
 	iniLoad.document.GetBool(L"System", L"mcp_enabled", &mcpEnabled);
 	DX12Mcp::Configure(mcpEnabled);

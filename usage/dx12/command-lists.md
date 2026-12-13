@@ -102,6 +102,8 @@ vb1->elementoffset(texcoord, 1) = 40
 
 子列表也可以包含一次 `drawindexed = from_caller` 和固定的 VS／PS Texture2D 槽赋值。它沿用调用方的几何和实例参数，固定槽直绑可在关闭逻辑记录与物理镜像时运行。开启 `mod_draw_srv_direct_strict` 后，单次调用者绘制或成对批次准备失败会拒绝对应绘制，分别记录 `DirectDrawCallerRejected` 或 `DirectDrawPairRejected`。普通模式下，单次调用者绘制沿用原绑定，成对批次可分别准备。三个及以上的批次准备失败会跳过该批。`mod_draw_srv`、`mod_draw_srv_direct` 和严格模式支持 F10 热重载。
 
+在加载器主配置 `d3dx.ini` 的 `[System]` 中设置 `recording_buffer_pool_mib = 512`，可调整顶点和索引采样、计算输出及间接绘制参数页共享的显存缓存上限。默认 512 MiB，按需分配，各命令分配器按实际使用量扩展。填 `0` 关闭缓冲池复用，超出预算的请求走临时分配。修改后按 F10 生效。调低预算时先释放空闲块，仍被录制命令引用的块等所属命令分配器重置后再回收。
+
 当前绘制的原生 VB 若为 40 字节的 `POSITION(float3) / NORMAL(float3) / TANGENT(float4)`，可用 `ResourcePose = sample vb0` 取得一份 GPU 顶点采样，供同一命令列表内的自定义计算读取。采样走 IA 和无光栅化的流输出，要求当前允许独立 GPU 命令且游戏未绑定流输出。需要继续绘制模型时，等采样与自定义计算成功后再执行 `handling = skip`。
 
 `ResourceIndices = sample ib` 取得当前索引绘制的原生索引区间，供同次调用的自定义计算读取。已知资源状态且对齐允许时，资源直接引用原生区间，保留原来的 16 位或 32 位编码。流输出采样时每个索引展开为一个 32 位值。采用 `ByteAddressBuffer` 读取，并用实际字节数区分布局。索引值未叠加 `first_vertex`。

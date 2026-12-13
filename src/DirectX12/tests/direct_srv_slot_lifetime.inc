@@ -173,16 +173,31 @@ void TestDirectSrvSlotLifetime(ID3D12Device *device)
 
 	{
 		constexpr UINT64 oneMiB = 1024 * 1024;
+		const auto root = std::filesystem::current_path() / (L"pool-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+		const auto child = root.parent_path() / (L"pool-child-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+		std::ofstream(child) << "[System]\nrecording_buffer_pool_mib=0\n";
+		const auto configure = [&](const char *value, DX12ModLoadReason reason = DX12ModLoadReason::UserReload) {
+			std::ofstream(root) << "[System]\nrecording_buffer_pool_mib=" << value <<
+				"\n[Include]\ninclude=" << child.filename().string() << "\n";
+			bool errors = false;
+			Require(DX12ModRuntimeLoad(root.c_str(), nullptr, nullptr, &errors, reason) && !errors,
+				"load the recording pool budget from the main configuration");
+		};
+		configure("64", DX12ModLoadReason::Initial);
 		std::vector<std::unique_ptr<List>> retained;
 		ComPtr<ID3D12Resource> secondDonorBuffer;
 		for (unsigned i = 0; i < 11; ++i) {
 			auto recording = std::make_unique<List>(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
-			const unsigned buffers = i < 10 ? 6 : 4;
-			for (unsigned n = 0; n < buffers; ++n) {
-				auto buffer = DX12AuditAcquireRecordedStreamBuffer(device, native(*recording), oneMiB);
-				Require(buffer != nullptr, "fill the ordinary shared stream budget");
-				if (i == 0 && n == 1)
-					secondDonorBuffer = buffer;
+			if (i < 10) {
+				for (unsigned n = 0; n < 6; ++n) {
+					auto buffer = DX12AuditAcquireRecordedStreamBuffer(device, native(*recording), oneMiB);
+					Require(buffer != nullptr, "fill the stream portion of the shared budget");
+					if (i == 0 && n == 1)
+						secondDonorBuffer = buffer;
+				}
+			} else {
+				Require(DX12AcquireRecordedComputeBuffer(device, native(*recording), 4 * oneMiB) != nullptr,
+					"compute output draws on the same budget");
 			}
 			Check(recording->list->Close());
 			retained.push_back(std::move(recording));
@@ -190,6 +205,8 @@ void TestDirectSrvSlotLifetime(ID3D12Device *device)
 		List requester(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 		Require(!DX12AuditAcquireRecordedStreamBuffer(device, native(requester), oneMiB),
 			"budget pressure cannot reclaim any live allocator leases");
+		Require(!DX12AcquireRecordedDrawArgumentPage(device, native(requester), true),
+			"guarded argument pages also respect the shared budget");
 		auto &donor = *retained.front();
 		Check(donor.list->Reset(donor.allocator.Get(), nullptr));
 		Require(!DX12AuditAcquireRecordedStreamBuffer(device, native(requester), oneMiB),
@@ -201,8 +218,35 @@ void TestDirectSrvSlotLifetime(ID3D12Device *device)
 		Check(donor.list->Reset(donor.allocator.Get(), nullptr));
 		Require(DX12AuditAcquireRecordedStreamBuffer(device, native(donor), oneMiB) == secondDonorBuffer,
 			"reclaiming under pressure leaves the donor's other idle buffers available for reuse");
+		for (unsigned i = 0; i < 4; ++i)
+			Require(DX12AuditAcquireRecordedStreamBuffer(device, native(donor), oneMiB) != nullptr,
+				"retain the remaining streams during compute reclamation");
 		Check(donor.list->Close());
+		Check(retained.back()->allocator->Reset());
+		Require(DX12AcquireRecordedDrawArgumentPage(device, native(requester), true) != nullptr,
+			"an argument page can reclaim idle compute storage under shared pressure");
+		configure("1");
+		Require(!DX12AcquireRecordedComputeBuffer(device, native(requester), 4),
+			"shrinking below live usage blocks new leases without underflow");
+		configure("65");
+		Require(DX12AcquireRecordedComputeBuffer(device, native(requester), 4 * oneMiB) != nullptr,
+			"a larger reloaded budget admits new leases immediately");
+		configure("0");
 		Check(requester.list->Close());
+		Check(requester.allocator->Reset());
+		Check(requester.list->Reset(requester.allocator.Get(), nullptr));
+		Require(!DX12AuditAcquireRecordedStreamBuffer(device, native(requester), 4), "zero disables pooling");
+		Check(requester.list->Close());
+		retained.clear();
+		configure("1");
+		List exact(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		Require(DX12AcquireRecordedComputeBuffer(device, native(exact), oneMiB - 1) &&
+			!DX12AcquireRecordedDrawArgumentPage(device, native(exact)),
+			"retirement returns the full budget and allocations charge the aligned size");
+		Check(exact.list->Close());
+		configure("-1");
+		std::filesystem::remove(root);
+		std::filesystem::remove(child);
 	}
 
 	List first(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -230,16 +274,26 @@ void TestDirectSrvSlotLifetime(ID3D12Device *device)
 	Require(poolReused == poolFirst && poolReused->GetDesc().Width >= 128,
 		"the completed allocator can reuse a stream buffer for a different capture size");
 	{
-		List budget(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
-		constexpr UINT64 oneMiB = 1024 * 1024;
-		for (int i = 0; i < 6; ++i)
-			Require(DX12AuditAcquireRecordedStreamBuffer(device, native(budget), oneMiB) != nullptr,
-				"stream captures use the bounded additional allocator budget");
-		Require(DX12AcquireRecordedComputeBuffer(device, native(budget), oneMiB) == nullptr,
-			"additional stream capacity cannot be claimed by compute buffers");
-		Require(DX12AuditAcquireRecordedStreamBuffer(device, native(budget), oneMiB) == nullptr,
-			"an allocator cannot grow past its combined stream budget");
-		Check(budget.list->Close());
+		List mixed(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+		auto *list = native(mixed);
+		std::array<ComPtr<ID3D12Resource>, 128> original;
+		for (unsigned pass = 0; pass < 2; ++pass) {
+			for (size_t i = 0; i < original.size(); ++i) {
+				ComPtr<ID3D12Resource> block;
+				if (i < 48)
+					block = DX12AuditAcquireRecordedStreamBuffer(device, list, 512 * 1024);
+				else if (i < 96)
+					block = DX12AcquireRecordedComputeBuffer(device, list, 128 + i);
+				else
+					block = DX12AcquireRecordedDrawArgumentPage(device, list, true);
+				Require(block && (!pass || block == original[i]), "grow and reuse mixed leases beyond the old slot limits");
+				original[i] = block;
+			}
+			Check(mixed.list->Close());
+			Check(mixed.allocator->Reset());
+			Check(mixed.list->Reset(mixed.allocator.Get(), nullptr));
+		}
+		Check(mixed.list->Close());
 	}
 	{
 		List compute(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);

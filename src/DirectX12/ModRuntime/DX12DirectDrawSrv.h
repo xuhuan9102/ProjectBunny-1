@@ -28,6 +28,8 @@ Microsoft::WRL::ComPtr<ID3D12Resource> DX12SampleDrawVertexRows(ID3D12Device *de
 	ID3D12GraphicsCommandList *list, const D3D12_VERTEX_BUFFER_VIEW &view);
 Microsoft::WRL::ComPtr<ID3D12Resource> DX12SampleDrawIndices(ID3D12Device *device,
 	ID3D12GraphicsCommandList *list, UINT firstIndex, UINT indexCount);
+void DX12ConfigureRecordedBufferPool(const Bunny::IniDocument &ini, const wchar_t *mainPath,
+	std::vector<std::wstring> &warnings);
 void DX12ResetRecordedStreamBuffers(ID3D12CommandAllocator *allocator);
 Microsoft::WRL::ComPtr<ID3D12Resource> DX12AcquireRecordedComputeBuffer(ID3D12Device *device,
 	ID3D12GraphicsCommandList *list, UINT64 bytes);

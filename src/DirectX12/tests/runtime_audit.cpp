@@ -11560,6 +11560,7 @@ int main(int argc, char **argv)
 		const bool hardwareGpuPalette = argc == 2 && !strcmp(argv[1], "--gpu-native-palette-uploads-hardware");
 		const bool hardwareTypedIb = argc == 2 && !strcmp(argv[1], "--gpu-index-gate-typed-hardware");
 		const bool hardwareCompute = argc == 2 && !strcmp(argv[1], "--custom-compute-commands-hardware");
+		const bool hardwareSlots = argc == 2 && !strcmp(argv[1], "--direct-srv-slot-lifetime-hardware");
 		const bool hardwareLocal = argc == 2 && !strcmp(argv[1], "--static-buffer-upload-hardware");
 		const bool hardwareParallelUpload = argc == 2 && !strcmp(argv[1], "--parallel-texture-upload-hardware");
 		if (textureCopies && argc == 3 && !strcmp(argv[2], "--hardware")) {
@@ -11572,7 +11573,7 @@ int main(int argc, char **argv)
 			}
 			printf("Texture copy adapter: %ls\n", desc.Description);
 		} else if (hardwareSkin || hardwareGpuPalette || hardwareTypedIb || hardwareCompute || hardwareLocal || hardwareParallelUpload ||
-			hardwareDescriptors || barrierProfile) {
+			hardwareSlots || hardwareDescriptors || barrierProfile) {
 			ComPtr<IDXGIFactory6> adapterFactory;
 			Check(factory.As(&adapterFactory));
 			Check(adapterFactory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)));
@@ -11653,7 +11654,7 @@ int main(int argc, char **argv)
 			puts("PASS DX12 sparse draw scene");
 			return FinishGpuAudit(device.Get(), debug != nullptr);
 		}
-		if (argc == 2 && !strcmp(argv[1], "--direct-srv-slot-lifetime")) {
+		if (hardwareSlots || (argc == 2 && !strcmp(argv[1], "--direct-srv-slot-lifetime"))) {
 			TestDirectSrvSlotLifetime(device.Get());
 			puts("PASS DX12 direct SRV slots are reused after allocator retirement");
 			return FinishGpuAudit(device.Get(), debug != nullptr);

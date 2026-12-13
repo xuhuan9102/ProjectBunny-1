@@ -550,34 +550,18 @@ ComPtr<ID3D12Resource> AllocateVertexStreamBuffer(ID3D12Device *device, UINT64 b
 constexpr GUID recordedStreamBuffersKey{0xd6e75a07, 0xbb56, 0x400b, {0x8f,0xfd,0x64,0x63,0x1f,0xf7,0x20,0x85}};
 std::atomic<UINT> recordedStreamPools{0};
 std::atomic<UINT64> recordedScratchBytes{0};
-std::atomic<UINT64> recordedLargeComputeBytes{0};
-std::atomic<UINT64> recordedIndexedDrawArgumentBytes{0};
+constexpr UINT64 DefaultRecordedPoolMiB = 512;
+std::atomic<UINT64> recordedBufferBudget{DefaultRecordedPoolMiB << 20};
 
 struct RecordedStreamBuffer
 {
 	ComPtr<ID3D12Resource> resource;
-	UINT64 bytes = 0;
-	D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
-	bool used = false;
+	UINT64 bytes;
+	D3D12_RESOURCE_FLAGS flags;
+	D3D12_RESOURCE_STATES initialState;
+	bool used = true;
 	unsigned idleResets = 0;
-	D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON;
-	bool usesAdditionalBudget = false;
 };
-
-bool ReserveRecordedScratchBytes(std::atomic<UINT64> &total, UINT64 bytes, UINT64 limit)
-{
-	UINT64 current = total.load(std::memory_order_relaxed);
-	do {
-		if (bytes > limit - current)
-			return false;
-	} while (!total.compare_exchange_weak(current, current + bytes, std::memory_order_relaxed));
-	return true;
-}
-
-constexpr UINT64 SmallBufferAllocatorBudget = 4 * 1024 * 1024;
-constexpr UINT64 AdditionalStreamAllocatorBudget = 2 * 1024 * 1024;
-constexpr UINT64 SmallBufferGlobalBudget = 64 * 1024 * 1024;
-constexpr size_t SmallBufferAllocatorLimit = 32;
 
 UINT64 AlignedRecordedBufferBytes(UINT64 bytes)
 {
@@ -585,273 +569,195 @@ UINT64 AlignedRecordedBufferBytes(UINT64 bytes)
 	return (bytes + alignment - 1) & ~(alignment - 1);
 }
 
-RecordedStreamBuffer *FindAvailableRecordedStreamBuffer(std::vector<RecordedStreamBuffer> &entries,
-	UINT64 capacity, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initialState, bool allowLarger)
+bool ReserveRecordedScratchBytes(UINT64 bytes)
 {
-	RecordedStreamBuffer *best = nullptr;
-	for (auto &entry : entries) {
-		if (entry.used || entry.flags != flags || entry.initialState != initialState || entry.bytes < capacity)
-			continue;
-		if (entry.bytes == capacity)
-			return &entry;
-		if (allowLarger && (!best || entry.bytes < best->bytes))
-			best = &entry;
-	}
-	return best;
+	UINT64 current = recordedScratchBytes.load(std::memory_order_relaxed);
+	do {
+		const auto limit = recordedBufferBudget.load(std::memory_order_relaxed);
+		if (current > limit || bytes > limit - current)
+			return false;
+	} while (!recordedScratchBytes.compare_exchange_weak(current, current + bytes, std::memory_order_relaxed));
+	return true;
 }
 
-class RecordedSmallStreamBuffers
+// All DEFAULT-heap blocks share a byte budget. Their lifetimes still belong to
+// individual command allocators, including closed lists that can be replayed.
+class RecordedBufferCache
 {
 public:
-	~RecordedSmallStreamBuffers()
+	~RecordedBufferCache()
 	{
-		recordedScratchBytes.fetch_sub(regularBytes + additionalBytes, std::memory_order_relaxed);
+		recordedScratchBytes.fetch_sub(allocated, std::memory_order_relaxed);
+	}
+
+	RecordedStreamBuffer *Find(UINT64 capacity, D3D12_RESOURCE_FLAGS flags,
+		D3D12_RESOURCE_STATES initialState, bool allowLarger)
+	{
+		// Recordings usually request the same sequence on each reset.
+		while (firstAvailable < entries.size() && entries[firstAvailable].used)
+			++firstAvailable;
+		RecordedStreamBuffer *best = nullptr;
+		for (size_t i = firstAvailable; i < entries.size(); ++i) {
+			auto &entry = entries[i];
+			if (entry.used || entry.flags != flags || entry.initialState != initialState || entry.bytes < capacity)
+				continue;
+			if (entry.bytes == capacity)
+				return &entry;
+			if (allowLarger && (!best || entry.bytes < best->bytes))
+				best = &entry;
+		}
+		return best;
 	}
 
 	void ReclaimIdle(UINT64 needed)
 	{
-		std::array<ComPtr<ID3D12Resource>, SmallBufferAllocatorLimit> retired;
-		size_t count = 0;
+		std::vector<ComPtr<ID3D12Resource>> retired;
 		UINT64 released = 0;
 		{
 			std::unique_lock lock(mutex, std::try_to_lock);
 			if (!lock.owns_lock())
 				return;
-			for (auto entry = entries.begin(); entry != entries.end() && released < needed;) {
-				if (entry->used) {
-					++entry;
+			for (auto &entry : entries) {
+				if (entry.used)
 					continue;
-				}
-				const UINT64 charge = AlignedRecordedBufferBytes(entry->bytes);
-				auto &bytes = entry->usesAdditionalBudget ? additionalBytes : regularBytes;
-				bytes -= charge;
-				released += charge;
-				retired[count++] = std::move(entry->resource);
-				entry = entries.erase(entry);
+				retired.push_back(std::move(entry.resource));
+				released += AlignedRecordedBufferBytes(entry.bytes);
+				if (released >= needed)
+					break;
 			}
+			if (!released)
+				return;
+			std::erase_if(entries, [](const auto &entry) { return !entry.resource; });
+			allocated -= released;
+			firstAvailable = 0;
 		}
-		if (!released)
-			return;
-		for (size_t i = 0; i < count; ++i)
-			retired[i].Reset();
+		retired.clear();
 		recordedScratchBytes.fetch_sub(released, std::memory_order_relaxed);
 		DX12_PROF_COUNT("Rm.RecordedStreamBudgetReclaims");
 	}
 
+	void Reset()
+	{
+		{
+			std::lock_guard lock(mutex);
+			firstAvailable = 0;
+			for (auto &entry : entries) {
+				entry.idleResets = entry.used ? 0 : entry.idleResets + 1;
+				entry.used = false;
+			}
+			std::erase_if(entries, [&](const RecordedStreamBuffer &entry) {
+				if (entry.idleResets < 6 || entry.bytes <= (1ull << 20) ||
+					!(entry.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+					return false;
+				const UINT64 charge = AlignedRecordedBufferBytes(entry.bytes);
+				allocated -= charge;
+				recordedScratchBytes.fetch_sub(charge, std::memory_order_relaxed);
+				return true;
+			});
+		}
+		// A smaller F10 budget can leave live recordings temporarily above the cap.
+		const UINT64 limit = recordedBufferBudget.load(std::memory_order_relaxed);
+		const UINT64 used = recordedScratchBytes.load(std::memory_order_relaxed);
+		if (used > limit)
+			ReclaimIdle(used - limit);
+	}
+
 	std::mutex mutex;
 	std::vector<RecordedStreamBuffer> entries;
-	UINT64 regularBytes = 0;
-	UINT64 additionalBytes = 0;
+	UINT64 allocated = 0;
+private:
+	size_t firstAvailable = 0;
 };
 
-std::mutex recordedSmallStreamRegistryMutex;
-std::vector<std::weak_ptr<RecordedSmallStreamBuffers>> recordedSmallStreamRegistry;
+std::mutex recordedBufferRegistryMutex;
+std::vector<std::weak_ptr<RecordedBufferCache>> recordedBufferRegistry;
 
-bool ReclaimAndReserveSmallBufferBytes(UINT64 bytes, RecordedSmallStreamBuffers &requester)
+void TrimRecordedBuffers(UINT64 target, RecordedBufferCache *requester = nullptr)
 {
-	std::vector<std::shared_ptr<RecordedSmallStreamBuffers>> donors;
+	std::vector<std::shared_ptr<RecordedBufferCache>> donors;
 	{
-		std::lock_guard lock(recordedSmallStreamRegistryMutex);
-		for (const auto &candidate : recordedSmallStreamRegistry) {
-			if (auto cache = candidate.lock(); cache && cache.get() != &requester)
+		std::lock_guard lock(recordedBufferRegistryMutex);
+		for (const auto &candidate : recordedBufferRegistry) {
+			if (auto cache = candidate.lock(); cache && cache.get() != requester)
 				donors.push_back(std::move(cache));
 		}
 	}
-	const auto reclaimAndReserve = [&](RecordedSmallStreamBuffers &cache) {
-		const UINT64 occupied = recordedScratchBytes.load(std::memory_order_relaxed);
-		if (occupied > SmallBufferGlobalBudget - bytes)
-			cache.ReclaimIdle(occupied - (SmallBufferGlobalBudget - bytes));
-		return ReserveRecordedScratchBytes(recordedScratchBytes, bytes, SmallBufferGlobalBudget);
-	};
 	for (const auto &donor : donors) {
-		if (reclaimAndReserve(*donor))
-			return true;
+		const UINT64 occupied = recordedScratchBytes.load(std::memory_order_relaxed);
+		if (occupied <= target)
+			return;
+		donor->ReclaimIdle(occupied - target);
 	}
-	return reclaimAndReserve(requester);
+	const UINT64 occupied = recordedScratchBytes.load(std::memory_order_relaxed);
+	if (requester && occupied > target)
+		requester->ReclaimIdle(occupied - target);
 }
 
 class RecordedStreamBuffers final : public Microsoft::WRL::RuntimeClass<
 	Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown>
 {
 public:
-	RecordedStreamBuffers() { recordedStreamPools.fetch_add(1, std::memory_order_relaxed); }
-	~RecordedStreamBuffers()
+	RecordedStreamBuffers() : cache(std::make_shared<RecordedBufferCache>())
 	{
-		recordedLargeComputeBytes.fetch_sub(largeAllocatedBytes, std::memory_order_relaxed);
-		recordedIndexedDrawArgumentBytes.fetch_sub(indexedDrawAllocatedBytes, std::memory_order_relaxed);
-		recordedStreamPools.fetch_sub(1, std::memory_order_relaxed);
+		std::lock_guard lock(recordedBufferRegistryMutex);
+		std::erase_if(recordedBufferRegistry, [](const auto &entry) { return entry.expired(); });
+		recordedBufferRegistry.push_back(cache);
+		recordedStreamPools.fetch_add(1, std::memory_order_relaxed);
 	}
+
+	~RecordedStreamBuffers() { recordedStreamPools.fetch_sub(1, std::memory_order_relaxed); }
+
+	void Reset() { cache->Reset(); }
 
 	ComPtr<ID3D12Resource> Acquire(ID3D12Device *device, UINT64 bytes, D3D12_RESOURCE_FLAGS flags,
 		D3D12_RESOURCE_STATES initialState)
 	{
 		DX12_PROF_STAGE_SCOPE(DirectDrawAcquireStreamBuffer);
-		const bool stream = flags == D3D12_RESOURCE_FLAG_NONE && initialState == D3D12_RESOURCE_STATE_COMMON;
 		const bool drawArguments = initialState == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-		if (drawArguments && (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-			return AcquireIndexedDrawArgumentPage(device);
-		const UINT64 allocationBytes = AlignedRecordedBufferBytes(bytes);
-		// Stream Output and its SRV use the requested byte count, so they can
-		// share backing buffers across different index counts. Keep the UAV
-		// path's exact-width allocation contract.
-		const UINT64 capacity = stream ? allocationBytes : bytes;
-		// Leave room for the current and previous outputs of two streams in
-		// the small pool. Wider compute outputs use the existing bounded pool
-		// with idle reclamation, even if one output would fit by itself.
-		const bool largeOutput = initialState == D3D12_RESOURCE_STATE_COMMON &&
-			(flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && allocationBytes > MaximumBytes / 4;
-		if (largeOutput) {
-			if (auto *entry = FindAvailableRecordedStreamBuffer(largeEntries, capacity, flags, initialState, stream)) {
-				entry->used = true;
-				DX12_PROF_COUNT("Rm.RecordingLargeComputeBufferReused");
-				DX12_PROF_COUNT("Rm.RecordingComputeBufferReused");
-				return entry->resource;
-			}
-			auto resource = AllocateLargeComputeBuffer(device, capacity, allocationBytes, flags);
-			if (resource || allocationBytes > MaximumBytes)
-				return resource;
-		}
-		return AcquireSmallBuffer(device, capacity, allocationBytes, flags, initialState, stream, drawArguments);
-	}
-
-	void Reset()
-	{
-		for (auto &page : indexedDrawPages)
-			page.used = false;
-		if (smallBuffers) {
-			std::lock_guard lock(smallBuffers->mutex);
-			// The native allocator has completed Reset. Its old recordings can
-			// no longer replay, so budget pressure may reclaim these leases.
-			for (auto &entry : smallBuffers->entries)
-				entry.used = false;
-		}
-		for (auto &entry : largeEntries) {
-			entry.idleResets = entry.used ? 0 : entry.idleResets + 1;
-			entry.used = false;
-		}
-		std::erase_if(largeEntries, [this](const RecordedStreamBuffer &entry) {
-			if (entry.idleResets < 6)
-				return false;
-			const UINT64 reserved = AlignedRecordedBufferBytes(entry.bytes);
-			largeAllocatedBytes -= reserved;
-			recordedLargeComputeBytes.fetch_sub(reserved, std::memory_order_relaxed);
-			return true;
-		});
-	}
-
-	static constexpr UINT64 MaximumBytes = SmallBufferAllocatorBudget;
-	static constexpr UINT64 MaximumComputeBufferBytes = 16 * 1024 * 1024;
-
-private:
-	ComPtr<ID3D12Resource> AcquireSmallBuffer(ID3D12Device *device, UINT64 capacity, UINT64 allocationBytes,
-		D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initialState, bool stream, bool drawArguments)
-	{
-		if (!smallBuffers) {
-			auto cache = std::make_shared<RecordedSmallStreamBuffers>();
-			cache->entries.reserve(SmallBufferAllocatorLimit);
-			std::lock_guard lock(recordedSmallStreamRegistryMutex);
-			std::erase_if(recordedSmallStreamRegistry, [](const auto &entry) { return entry.expired(); });
-			recordedSmallStreamRegistry.push_back(cache);
-			smallBuffers = std::move(cache);
-		}
-		auto &cache = *smallBuffers;
-		std::unique_lock lock(cache.mutex);
-		if (auto *entry = FindAvailableRecordedStreamBuffer(cache.entries, capacity, flags, initialState, stream)) {
+		const bool writable = (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+		const bool stream = !drawArguments && !writable;
+		const UINT64 charge = AlignedRecordedBufferBytes(bytes);
+		// Stream output carries its own byte count. Compute views require exact widths.
+		const UINT64 capacity = stream ? charge : bytes;
+		std::unique_lock lock(cache->mutex);
+		if (auto *entry = cache->Find(capacity, flags, initialState, stream)) {
 			entry->used = true;
-			DX12_PROF_COUNT(drawArguments ? "Rm.RecordingDrawArgumentPageReused" :
-				stream ? "Rm.DirectDrawStreamBufferReused" : "Rm.RecordingComputeBufferReused");
+			if (writable && charge > (1ull << 20))
+				DX12_PROF_COUNT("Rm.RecordingLargeComputeBufferReused");
+			if (drawArguments)
+				DX12_PROF_COUNT(writable ? "Rm.RecordingIndexedDrawArgumentPageReused" : "Rm.RecordingDrawArgumentPageReused");
+			else
+				DX12_PROF_COUNT(stream ? "Rm.DirectDrawStreamBufferReused" : "Rm.RecordingComputeBufferReused");
 			return entry->resource;
 		}
-		bool useAdditional = allocationBytes > MaximumBytes - cache.regularBytes;
-		if (cache.entries.size() >= SmallBufferAllocatorLimit || (useAdditional &&
-			(!stream || allocationBytes > AdditionalStreamAllocatorBudget - cache.additionalBytes))) {
-			DX12_PROF_COUNT("Rm.RecordedStreamAllocatorBudgetMisses");
-			return {};
-		}
-		if (!ReserveRecordedScratchBytes(recordedScratchBytes, allocationBytes, SmallBufferGlobalBudget)) {
-			// A donor may be recording on a different thread. Drop the local lock
-			// before visiting other caches, even if they only have completed leases.
+		if (!ReserveRecordedScratchBytes(charge)) {
+			// A donor can be recording on another thread. Never hold two cache locks.
 			lock.unlock();
-			if (!ReclaimAndReserveSmallBufferBytes(allocationBytes, cache)) {
+			const UINT64 limit = recordedBufferBudget.load(std::memory_order_relaxed);
+			if (charge <= limit)
+				TrimRecordedBuffers(limit - charge, cache.get());
+			if (!ReserveRecordedScratchBytes(charge)) {
 				DX12_PROF_COUNT("Rm.RecordedStreamTotalBudgetMisses");
 				return {};
 			}
 			lock.lock();
-			useAdditional = allocationBytes > MaximumBytes - cache.regularBytes;
 		}
-
 		auto resource = AllocateVertexStreamBuffer(device, capacity, D3D12_HEAP_TYPE_DEFAULT, initialState, flags);
 		if (!resource) {
-			recordedScratchBytes.fetch_sub(allocationBytes, std::memory_order_relaxed);
+			recordedScratchBytes.fetch_sub(charge, std::memory_order_relaxed);
 			return {};
 		}
-		cache.entries.push_back({resource, capacity, flags, true, 0, initialState, useAdditional});
-		if (useAdditional) {
-			cache.additionalBytes += allocationBytes;
-			DX12_PROF_COUNT("Rm.RecordedStreamAdditionalBuffers");
-		} else {
-			cache.regularBytes += allocationBytes;
-		}
-		if (drawArguments)
-			DX12_PROF_COUNT("Rm.RecordingDrawArgumentPageAllocated");
-		return resource;
-	}
-
-	ComPtr<ID3D12Resource> AcquireIndexedDrawArgumentPage(ID3D12Device *device)
-	{
-		constexpr UINT64 pageBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-		constexpr UINT64 totalBudget = 16 * 1024 * 1024;
-		for (auto &page : indexedDrawPages) {
-			if (page.used)
-				continue;
-			if (page.resource) {
-				DX12_PROF_COUNT("Rm.RecordingIndexedDrawArgumentPageReused");
-			} else {
-				if (!ReserveRecordedScratchBytes(recordedIndexedDrawArgumentBytes, pageBytes, totalBudget))
-					return {};
-				page.resource = AllocateVertexStreamBuffer(device, pageBytes, D3D12_HEAP_TYPE_DEFAULT,
-					D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-				if (!page.resource) {
-					recordedIndexedDrawArgumentBytes.fetch_sub(pageBytes, std::memory_order_relaxed);
-					return {};
-				}
-				indexedDrawAllocatedBytes += pageBytes;
-				DX12_PROF_COUNT("Rm.RecordingIndexedDrawArgumentPageAllocated");
-			}
-			page.used = true;
-			return page.resource;
-		}
-		return {};
-	}
-
-	ComPtr<ID3D12Resource> AllocateLargeComputeBuffer(ID3D12Device *device, UINT64 capacity, UINT64 bytes,
-		D3D12_RESOURCE_FLAGS flags)
-	{
-		constexpr UINT64 maximumAllocatorBytes = 32 * 1024 * 1024;
-		constexpr UINT64 maximumTotalBytes = 192 * 1024 * 1024;
-		if (bytes > maximumAllocatorBytes - largeAllocatedBytes ||
-			!ReserveRecordedScratchBytes(recordedLargeComputeBytes, bytes, maximumTotalBytes)) {
-			DX12_PROF_COUNT("Rm.RecordingLargeComputeBufferBudgetMisses");
-			return {};
-		}
-		auto resource = AllocateVertexStreamBuffer(device, capacity, D3D12_HEAP_TYPE_DEFAULT,
-			D3D12_RESOURCE_STATE_COMMON, flags);
-		if (resource) {
-			largeEntries.push_back({resource, capacity, flags, true});
-			largeAllocatedBytes += bytes;
+		cache->entries.push_back({resource, capacity, flags, initialState});
+		cache->allocated += charge;
+		if (writable && charge > (1ull << 20))
 			DX12_PROF_COUNT("Rm.RecordingLargeComputeBufferAllocated");
-		} else {
-			recordedLargeComputeBytes.fetch_sub(bytes, std::memory_order_relaxed);
-		}
+		if (drawArguments)
+			DX12_PROF_COUNT(writable ? "Rm.RecordingIndexedDrawArgumentPageAllocated" : "Rm.RecordingDrawArgumentPageAllocated");
 		return resource;
 	}
 
-	std::shared_ptr<RecordedSmallStreamBuffers> smallBuffers;
-	UINT64 largeAllocatedBytes = 0;
-	UINT64 indexedDrawAllocatedBytes = 0;
-	std::vector<RecordedStreamBuffer> largeEntries;
-	// Bounds-check pages keep their own quota so sampling streams can still use their full budget.
-	std::array<RecordedStreamBuffer, 4> indexedDrawPages;
+private:
+	std::shared_ptr<RecordedBufferCache> cache;
 };
 
 ComPtr<RecordedStreamBuffers> FindRecordedStreamBuffers(ID3D12CommandAllocator *allocator)
@@ -869,9 +775,7 @@ ComPtr<ID3D12Resource> AcquireRecordedStreamBuffer(ID3D12Device *device, const D
 	D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON)
 {
 	auto *allocator = runtime.recordingAllocator;
-	const UINT64 limit = flags == D3D12_RESOURCE_FLAG_NONE ?
-		RecordedStreamBuffers::MaximumBytes : RecordedStreamBuffers::MaximumComputeBufferBytes;
-	if (!allocator || !bytes || bytes > limit)
+	if (!allocator || !bytes || bytes > recordedBufferBudget.load(std::memory_order_relaxed))
 		return {};
 	// Each allocator permits one recorder at a time. Keep every slot distinct
 	// until Reset so a closed list can be submitted again or in a different order.
@@ -1366,6 +1270,32 @@ ComPtr<ID3D12Resource> DX12SampleDrawIndices(ID3D12Device *device, ID3D12Graphic
 	if (firstIndex > available || indexCount > available - firstIndex)
 		return {};
 	return RecordIaStream(device, list, *runtime, nullptr, firstIndex, indexCount, UINT64{indexCount} * sizeof(UINT));
+}
+
+void DX12ConfigureRecordedBufferPool(const Bunny::IniDocument &ini, const wchar_t *mainPath,
+	std::vector<std::wstring> &warnings)
+{
+	UINT64 mib = DefaultRecordedPoolMiB;
+	if (const auto *system = ini.FindSection(L"System")) {
+		for (auto it = system->entries.rbegin(); it != system->entries.rend(); ++it) {
+			if (!it->hasEquals || it->sourcePath != mainPath || _wcsicmp(it->key.c_str(), L"recording_buffer_pool_mib"))
+				continue;
+			wchar_t *end = nullptr;
+			errno = 0;
+			const long value = std::wcstol(it->value.c_str(), &end, 10);
+			if (errno == ERANGE || end == it->value.c_str() || *end || value < 0)
+				warnings.push_back(L"Invalid [System] recording_buffer_pool_mib = " + it->value);
+			else
+				mib = static_cast<UINT64>(value);
+			break;
+		}
+	}
+	const UINT64 limit = mib << 20;
+	recordedBufferBudget.store(limit, std::memory_order_relaxed);
+	if (recordedScratchBytes.load(std::memory_order_relaxed) > limit)
+		TrimRecordedBuffers(limit);
+	DX12_LOG("DX12RecordingBufferPool", "budgetMiB=%llu,pooledBytes=%llu", mib,
+		recordedScratchBytes.load(std::memory_order_relaxed));
 }
 
 void DX12ResetRecordedStreamBuffers(ID3D12CommandAllocator *allocator)
