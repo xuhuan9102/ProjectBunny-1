@@ -501,8 +501,21 @@ struct WorkingResourceUse
 	D3D12_RESOURCE_STATES initialState, readState;
 };
 
+const DX12RecordingResource *FindRecordingResource(const DX12CommandExecutionRuntimeSnapshot *config,
+	const std::wstring &name)
+{
+	if (!config)
+		return nullptr;
+	const auto found = config->recordingResources.find(name);
+	return found == config->recordingResources.end() ? nullptr : &found->second;
+}
+
 std::wstring SnapshotKey(const std::wstring &name)
 {
+	if (!DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::InterpretDrawTable)) {
+		if (const auto *prepared = FindRecordingResource(LoadCommandExecutionRuntimeSnapshot(), name))
+			return prepared->key;
+	}
 	return Bunny::IniDocumentText::ToLower(name);
 }
 
@@ -576,6 +589,10 @@ UINT UploadBufferElementSize(const DX12LoadedResource &resource)
 
 ComputeBufferLayout DeclaredLayout(const std::wstring &name, ComputeBufferLayout fallback, UINT *copyStructureStride = nullptr)
 {
+	if (!copyStructureStride && !DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::ResolveBufferDeclarations)) {
+		if (const auto *prepared = FindRecordingResource(LoadCommandExecutionRuntimeSnapshot(), name))
+			return prepared->overridesLayout ? ComputeBufferLayout{prepared->format, prepared->stride} : fallback;
+	}
 	AcquireSRWLockShared(&gModLock);
 	const auto entry = gModResources.find(name);
 	if (entry != gModResources.end()) {
@@ -615,23 +632,27 @@ bool SetView(ResolvedBinding &resolved, const ComputeBinding &binding,
 static bool RecordingBufferLayout(const std::wstring &name, DX12ComputeBufferSnapshot &view,
 	bool &publishToLaterDraws, bool &fullWrite)
 {
-	DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
-	const auto entry = gModResources.find(name);
-	const bool scoped = entry != gModResources.end() && entry->second.recordingComputeResource;
-	if (scoped) {
-		const auto &config = entry->second;
-		if (ResourceConfigLooksLikeBuffer(config) && config.filename.empty() && config.data.empty()) {
-			const auto layout = ResolveModBufferLayout(config, 0);
-			view.format = layout.format;
-			view.stride = config.format.empty() ? layout.stride : DX12PsoInputLayoutUtils::FormatSize(view.format);
-			view.byteWidth = layout.byteWidth;
-			view.structureStride = layout.structureStride;
-			publishToLaterDraws = config.publishRecordingComputeBuffer;
-			fullWrite = config.fullWriteComputeBuffer;
-		}
+	DX12RecordingResource fallback;
+	const auto *prepared = DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::ResolveBufferDeclarations) ?
+		nullptr : FindRecordingResource(LoadCommandExecutionRuntimeSnapshot(), name);
+	if (!prepared) {
+		DX12_LOCK_ACQUIRE_SHARED(&gModLock, "Lock.modShared");
+		const auto entry = gModResources.find(name);
+		if (entry != gModResources.end() && entry->second.recordingComputeResource)
+			fallback.Prepare(entry->second);
+		ReleaseSRWLockShared(&gModLock);
+		prepared = &fallback;
 	}
-	ReleaseSRWLockShared(&gModLock);
-	return scoped;
+	if (!prepared->recordingBuffer)
+		return false;
+	const auto &layout = *prepared->recordingBuffer;
+	view.format = layout.format;
+	view.stride = layout.stride;
+	view.byteWidth = layout.byteWidth;
+	view.structureStride = layout.structureStride;
+	publishToLaterDraws = prepared->publish;
+	fullWrite = prepared->fullWrite;
+	return true;
 }
 
 static std::shared_ptr<DX12RecordingComputeBuffer> CreateRecordingComputeBuffer(
@@ -2353,14 +2374,20 @@ DX12RecordingComputeBuffer *DX12FindWrittenComputeBuffer(
 DX12RecordingComputeBuffer *DX12FindComputeVertexBuffer(ID3D12GraphicsCommandList *list,
 	const DX12CustomComputeSession *session, const std::wstring &name)
 {
-	if (auto *written = DX12FindWrittenComputeBuffer(session, name))
-		return written;
 	const auto *state = DX12CommandListRuntime::GetStatePtrFast(list);
-	if (!state || !state->recordingComputeResources || state->recordingComputeResources->buffers.empty())
+	const auto *recording = state ? state->recordingComputeResources.get() : nullptr;
+	const bool written = session && !session->writtenBuffers.empty();
+	const bool published = recording && !recording->buffers.empty();
+	if (!written && !published)
 		return nullptr;
 	const auto resource = Bunny::DX12ResourceAliasStore::BindingNameWithoutRefPrefix(name);
 	const auto key = SnapshotKey(gResourceAliases.HasAny() ? gResourceAliases.Resolve(resource) : resource);
-	const auto *buffer = FindPublishedRecordingBuffer(*state->recordingComputeResources, key);
+	if (written) {
+		const auto it = session->writtenBuffers.find(key);
+		if (it != session->writtenBuffers.end() && it->second)
+			return it->second.get();
+	}
+	const auto *buffer = published ? FindPublishedRecordingBuffer(*recording, key) : nullptr;
 	return buffer ? buffer->get() : nullptr;
 }
 
@@ -2582,20 +2609,10 @@ std::optional<DX12ComputeResourceRef> DX12ComputeResourceRef::CaptureSlot(D3D12_
 	return reference;
 }
 
-static auto FindResourceDeclaration(const DX12CommandExecutionRuntimeSnapshot &config,
-	const std::wstring &name, std::wstring_view iniNamespace)
-{
-	const auto scoped = Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(iniNamespace));
-	auto entry = config.resourceProperties.find(SnapshotKey(scoped));
-	if (entry == config.resourceProperties.end() && scoped != name)
-		entry = config.resourceProperties.find(SnapshotKey(name));
-	return entry;
-}
-
 bool DX12NamedResourceDeclared(const std::wstring &name, std::wstring_view iniNamespace)
 {
 	const auto *config = LoadCommandExecutionRuntimeSnapshot();
-	return config && FindResourceDeclaration(*config, name, iniNamespace) != config->resourceProperties.end();
+	return config && config->FindDeclaration(name, iniNamespace) != config->resourceProperties.end();
 }
 
 static float ResourceFormatResult(DXGI_FORMAT format)
@@ -2829,7 +2846,7 @@ std::optional<float> DX12ReadNamedResourceProperty(ID3D12Device *device, ID3D12G
 	const auto config = CommandExecutionRuntimeSnapshotTlsRef();
 	if (!config)
 		return {};
-	const auto entry = FindResourceDeclaration(*config, name, iniNamespace);
+	const auto entry = config->FindDeclaration(name, iniNamespace);
 	if (entry == config->resourceProperties.end())
 		return {}; // DX11 rejects a resource section that was never declared.
 	const uint32_t declared = entry->second.DeclaredProperty(property);

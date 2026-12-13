@@ -11202,6 +11202,8 @@ static int FinishGpuAudit(ID3D12Device *device, bool debug)
 struct DX12RecordingConditionTestInputs
 {
 	uint64_t bytes = 7684480;
+	float stride = 20;
+	mutable std::vector<unsigned> iaReads;
 	unsigned targets = 4;
 	std::vector<unsigned> reads;
 	mutable std::vector<std::wstring> resourceReads;
@@ -11253,11 +11255,19 @@ static void TestRecordingConditions()
 		actions[0].key = L"if $selection == 1";
 		actions[1].kind = Kind::SetShaderResource;
 		actions[1].target.stage = Bunny::CommandListShaderStage::Pixel;
+		actions[1].target.kind = Bunny::CommandListTargetKind::ShaderResource;
+		actions[1].resource = L"ResourceFirst";
 		actions[2].kind = Kind::DrawIndexed;
+		actions[2].argCount = 3;
+		actions[2].args[0] = 12;
+		actions[2].args[1] = 7;
+		actions[2].args[2] = static_cast<UINT>(-3);
 		actions[3].kind = Kind::ControlFlow;
 		actions[3].key = L"else";
 		actions[4] = actions[1];
-		actions[5].kind = Kind::DrawIndexed;
+		actions[4].resource = L"ref ResourceSecond";
+		actions[5] = actions[2];
+		actions[5].args[0] = 21;
 		actions[6].kind = Kind::ControlFlow;
 		actions[6].key = L"endif";
 		for (auto &action : actions)
@@ -11268,23 +11278,54 @@ static void TestRecordingConditions()
 		const auto *first = plan.SelectDrawActions(actions, vm, 1);
 		Require(first && *first == std::vector<size_t>{1, 2} && plan.SelectDrawActions(actions, vm, 1) == first,
 			"draw selection keeps the matching material writes and draws in order");
+		Require(plan.drawTable && plan.drawTable->steps[1].literalSource && !plan.drawTable->steps[4].literalSource,
+			"record plain and reference material sources separately");
+		const auto replay = [&](const std::vector<size_t> &selection, UINT count) {
+			DX12ModIaReplacement result;
+			DX12CommandListExecutor executor(nullptr, nullptr, {}, {}, &result);
+			executor.ReplayDrawTable(*plan.drawTable, selection);
+			Require(result.draws.size() == 1 && result.draws[0].indexed && result.draws[0].count == count &&
+				result.draws[0].start == 7 && result.draws[0].baseVertex == -3, "replay the selected indexed draw arguments");
+		};
+		replay(*first, 12);
 		Vm::SetGlobal(migoto::NamespacedVariable(L"$selection", L"drawselection"), 2);
 		const auto *changed = plan.SelectDrawActions(actions, vm, 1);
 		Require(changed && *changed == std::vector<size_t>{4, 5},
 			"a scoped variable change invalidates the previous draw selection");
+		replay(*changed, 21);
 		vm.PushLocalScope();
 		vm.localScopes.back()[L"$selection"] = 1;
 		Require(!plan.SelectDrawActions(actions, vm, 1), "delegate local variable shadowing to the VM");
 		vm.PopLocalScope();
 		actions[1].kind = Kind::VariableAssignment;
 		plan = BuildDx12InterpretedTextureActionsPlan(actions);
-		Require(!plan.SelectDrawActions(actions, vm, 2), "delegate effectful draw lists to the VM");
+		Require(!plan.drawTable && !plan.SelectDrawActions(actions, vm, 2), "delegate effectful draw lists to the VM");
+	}
+	{
+		Bunny::CommandListAction action;
+		action.kind = Bunny::CommandListActionKind::ResourceAssignment;
+		action.value = L" SaMpLe vb3 11532 ReUsE ";
+		action.resource = L"ResourcePose";
+		auto plan = BuildDx12InterpretedTextureActionsPlan({action});
+		Require(plan.iaSamples.size() == 1 && plan.iaSamples[0] && plan.iaSamples[0]->vertexSlot == 3 &&
+			plan.iaSamples[0]->rows == 11532 && plan.iaSamples[0]->reuse, "predecode slot, sample rows and reuse");
+		for (const auto *invalid : {L"sample vb32", L"sample vb0 0", L"sample vb1 invalid", L"sample ib reuse"}) {
+			action.value = invalid;
+			Require(BuildDx12InterpretedTextureActionsPlan({action}).iaSamples.empty(), "reject invalid sample operands");
+		}
 	}
 	DX12RecordingConditionTestInputs legacyInput, compiledInput;
 	Vm::State legacy, compiled;
 	const auto configure = [](Vm::State &vm, DX12RecordingConditionTestInputs &input) {
 		vm.resourceContext = &input;
 		vm.drawContext = &input;
+		vm.iaProperty = [](const void *context, std::optional<unsigned> slot,
+			migoto::ResourceProperty property, const DrawCallParameters &) {
+			const auto &inputs = *static_cast<const DX12RecordingConditionTestInputs *>(context);
+			Require(slot && *slot == 31 && property == migoto::ResourceProperty::Stride, "read the selected live vertex slot");
+			inputs.iaReads.push_back(*slot);
+			return inputs.stride;
+		};
 		vm.resourceDeclared = [](const std::wstring &name, std::wstring_view) {
 			return _wcsicmp(name.c_str(), L"ResourceMissing") != 0;
 		};
@@ -11305,6 +11346,24 @@ static void TestRecordingConditions()
 	};
 	configure(legacy, legacyInput);
 	configure(compiled, compiledInput);
+	const std::wstring strideGuard = L"if vb31->stride == 20 || vb31->stride == -2";
+	const auto stridePlan = DX12RecordingCondition::Compile(strideGuard);
+	Require(stridePlan && stridePlan->HasTypedExpression(), "compile vertex stride comparisons at load time");
+	for (unsigned mask : {0u, static_cast<unsigned>(DX12RecordingVariants::Option::InterpretIaStride)}) {
+		DX12RecordingVariants::Set(mask);
+		for (float value : {20.f, 24.f, -2.f, 0.f}) {
+			legacyInput.stride = compiledInput.stride = value;
+			legacy.ApplyControlFlow(strideGuard, L"");
+			stridePlan->Apply(compiled, L"");
+			Require(legacy.Active() == compiled.Active() && compiled.Active() == (value == 20.f || value == -2.f) &&
+				legacyInput.iaReads == compiledInput.iaReads, "keep vertex view changes and short-circuit order");
+			legacy.ApplyControlFlow(L"endif");
+			compiled.ApplyControlFlow(L"endif");
+		}
+	}
+	DX12RecordingVariants::Set(0);
+	const auto invalidStride = DX12RecordingCondition::Compile(L"if vb32->stride == -2");
+	Require(invalidStride && !invalidStride->HasTypedExpression(), "invalid vertex slots use shared syntax validation");
 	const std::wstring dispatchFilter = L"if thread_group_count_x == 250 && thread_group_count_y == 1 && thread_group_count_z == 1";
 	const auto filter = DX12RecordingCondition::Compile(dispatchFilter);
 	Require(filter && filter->HasTypedExpression(), "prepare a dispatch dimension filter at load time");

@@ -1321,6 +1321,9 @@ public:
 	std::shared_ptr<const DX12GraphicsStreamState> stream;
 	std::vector<unsigned char> vsBytecode;
 	std::vector<unsigned char> psBytecode;
+	// gModLock protects the result. A zero mask is a successful reflection.
+	std::optional<UINT64> directPixelTextures;
+	UINT64 failedReflectionGeneration = UINT64_MAX;
 	std::vector<unsigned char> dsBytecode;
 	std::vector<unsigned char> hsBytecode;
 	std::vector<unsigned char> gsBytecode;
@@ -1974,12 +1977,19 @@ void BuildDx12TextureOverrideSectionIds(
 	std::unordered_map<std::wstring, uint32_t> *sectionIds);
 
 
-inline void BindDx12RunTargets(DX12InterpretedTextureActionsPlan &plan,
+inline void BindDx12ActionPlan(DX12InterpretedTextureActionsPlan &plan,
 	const std::vector<Bunny::CommandListAction> &actions,
-	const DX12CommandExecutionRuntimeSnapshot &snapshot)
+	DX12CommandExecutionRuntimeSnapshot &snapshot)
 {
 	for (size_t i = 0; i < actions.size(); ++i) {
 		const auto &action = actions[i];
+		if (!plan.conditions.empty() && plan.conditions[i]) {
+			for (const auto &name : plan.conditions[i]->NamedResources()) {
+				const auto entry = snapshot.FindDeclaration(name, action.iniNamespace);
+				if (entry != snapshot.resourceProperties.end())
+					snapshot.conditionResources[action.iniNamespace].try_emplace(name, entry->first);
+			}
+		}
 		if (action.kind != Bunny::CommandListActionKind::Run)
 			continue;
 		if (plan.runTargets.empty())
@@ -2011,11 +2021,16 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	snapshot->drawOverrideGate = std::move(drawOverrideGate);
 	snapshot->frameLimits = std::move(frameLimits);
 	snapshot->resourceProperties.reserve(resources.size());
-	for (const auto &[name, config] : resources)
-		snapshot->resourceProperties.emplace(Bunny::IniDocumentText::ToLower(name),
+	snapshot->recordingResources.reserve(resources.size());
+	for (const auto &[name, config] : resources) {
+		auto &prepared = snapshot->recordingResources[name];
+		prepared.key = Bunny::IniDocumentText::ToLower(name);
+		prepared.Prepare(config);
+		snapshot->resourceProperties.emplace(prepared.key,
 			DX12NamedResourcePropertyConfig{name, config.textureWidth, config.textureHeight,
 				config.hasArraySize ? config.arraySize : UINT32_MAX, config.textureMipLevels,
-				config.hasStride ? config.stride : UINT32_MAX, ParseDx12ResourceFormat(config.format)});
+				config.hasStride ? config.stride : UINT32_MAX, prepared.format});
+	}
 	snapshot->anyTextureOverridePreRuntimeEffect =
 		AnyRuntimeEffectInMap(textureOverridePreRuntimeEffect);
 	snapshot->anyTextureOverridePostRuntimeEffect =
@@ -2029,7 +2044,7 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 	for (const auto &[name, config] : snapshot->commandLists) {
 		auto plan = BuildDx12InterpretedTextureActionsPlan(config->actions,
 			Bunny::DX12CustomShaderElementParser::IsCustomShaderSectionName(config->section));
-		BindDx12RunTargets(plan, config->actions, *snapshot);
+		BindDx12ActionPlan(plan, config->actions, *snapshot);
 		snapshot->commandListActionPlans.emplace(config.get(), std::move(plan));
 	}
 	auto makeTriggered = [](
@@ -2138,7 +2153,7 @@ BuildDx12CommandExecutionRuntimeSnapshot(
 		auto plan = std::make_shared<DX12CompiledTextureOverridePlan>(planIt->second);
 		if (const auto config = snapshot->textureOverridesBySectionId.find(item.second);
 			plan->hasUnsupportedCommandActions && config != snapshot->textureOverridesBySectionId.end())
-			BindDx12RunTargets(plan->interpretedActions, config->second->actions, *snapshot);
+			BindDx12ActionPlan(plan->interpretedActions, config->second->actions, *snapshot);
 		snapshot->compiledTextureOverridePlans.emplace(item.first, std::move(plan));
 	}
 	for (const auto &item : compiledShaderOverridePlans) {

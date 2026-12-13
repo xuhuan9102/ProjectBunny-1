@@ -11,10 +11,12 @@
 // Include Core/DX12ModState.h (or its umbrella Core/DX12Core.h).
 #include "../Config/DX12Config.h"
 #include "DX12CompiledPlans.h"
+#include "DX12LoadedResourceState.h"
 
 #include <atomic>
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -61,6 +63,21 @@ struct DX12NamedResourcePropertyConfig {
 	}
 };
 
+// Immutable declaration only. The bound allocation, resource state and
+// write revision still come from the current recording.
+struct DX12RecordingResource
+{
+	std::wstring key;
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	UINT stride = 0;
+	bool overridesLayout = false;
+	bool publish = false;
+	bool fullWrite = false;
+	std::optional<DX12BufferProperties> recordingBuffer;
+
+	void Prepare(const Bunny::ResourceConfig &config);
+};
+
 struct DX12DrawOverrideGateConfig {
 	std::vector<Bunny::CommandListTarget> slots;
 	bool regionHashes = false;
@@ -74,6 +91,28 @@ public:
 	DX12DrawOverrideGateConfig drawOverrideGate;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 	std::unordered_map<std::wstring, DX12NamedResourcePropertyConfig> resourceProperties;
+	// Exact spelling from the INI to the canonical recording key. Unknown
+	// spellings and dynamic aliases still use the normal conversion.
+	std::unordered_map<std::wstring, DX12RecordingResource> recordingResources;
+	std::map<std::wstring, std::unordered_map<std::wstring, std::wstring>, std::less<>> conditionResources;
+
+	auto FindDeclaration(const std::wstring &name, std::wstring_view iniNamespace) const
+	{
+		if (!DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::InterpretDrawTable)) {
+			const auto scope = conditionResources.find(iniNamespace);
+			if (scope != conditionResources.end()) {
+				const auto cached = scope->second.find(name);
+				if (cached != scope->second.end())
+					return resourceProperties.find(cached->second);
+			}
+		}
+		const auto scoped = Bunny::MigotoCommandListParserText::ResolveResourceReference(name, std::wstring(iniNamespace));
+		auto entry = resourceProperties.find(Bunny::IniDocumentText::ToLower(scoped));
+		if (entry == resourceProperties.end() && scoped != name)
+			entry = resourceProperties.find(Bunny::IniDocumentText::ToLower(name));
+		return entry;
+	}
+
 	bool anyTextureOverridePreRuntimeEffect = false;
 	bool anyTextureOverridePostRuntimeEffect = false;
 	std::unordered_map<std::wstring, bool> commandListRuntimeEffect;

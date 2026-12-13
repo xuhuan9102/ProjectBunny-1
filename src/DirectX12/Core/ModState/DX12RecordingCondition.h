@@ -15,7 +15,7 @@ class DX12RecordingCondition
 	using Vm = MigotoCommandVmUtils;
 
 	enum class Input { Literal, Variable, ComputeSucceeded, RenderTargetCount, DeclaresTexture, ResourceSize,
-		ThreadGroupsX, ThreadGroupsY, ThreadGroupsZ };
+		ThreadGroupsX, ThreadGroupsY, ThreadGroupsZ, VertexStride };
 	enum class Compare { Truth, Not, Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual };
 
 	struct Operand
@@ -40,6 +40,10 @@ class DX12RecordingCondition
 			case Input::ComputeSucceeded:
 				return prepared ? static_cast<float>(context.computeDispatchSucceeded) :
 					static_cast<float>(Vm::LookupVariable(context, name));
+			case Input::VertexStride:
+				return context.iaProperty && context.call ?
+					context.iaProperty(context.resourceContext, slot, migoto::ResourceProperty::Stride, *context.call) :
+					ResourcePropertyResult::RESOURCE_NOT_FOUND;
 			case Input::ResourceSize:
 				if (*propertiesValid) {
 					const auto value = context.resourceProperty(context.resourceContext, name, context.iniNamespace,
@@ -137,6 +141,7 @@ class DX12RecordingCondition
 	std::wstring preparedNamespace;
 	std::vector<Term> terms;
 	std::vector<std::wstring> resourceDeclarations;
+	bool readsVertexStride = false;
 	std::shared_ptr<const GroupedExpression> grouped;
 	bool isAnd = false;
 	size_t safePrefix = 0;
@@ -156,6 +161,15 @@ class DX12RecordingCondition
 		if (text == L"thread_group_count_x" || text == L"thread_group_count_y" || text == L"thread_group_count_z") {
 			result.input = text.back() == L'x' ? Input::ThreadGroupsX :
 				text.back() == L'y' ? Input::ThreadGroupsY : Input::ThreadGroupsZ;
+			return result;
+		}
+		constexpr std::wstring_view stride = L"->stride";
+		if (text.starts_with(L"vb") && text.ends_with(stride)) {
+			const std::wstring name(Trim(text.substr(0, text.size() - stride.size())));
+			if (!MigotoIniCommandListUtils::ParseUnsignedSuffix(name, 2, &result.slot) ||
+				result.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+				return {};
+			result.input = Input::VertexStride;
 			return result;
 		}
 		if (text.starts_with(L"resource") && text.ends_with(L"->size")) {
@@ -181,7 +195,8 @@ class DX12RecordingCondition
 				result.slot = result.slot * 10 + (digit - L'0');
 			return result;
 		}
-		if (text.find_first_not_of(L"0123456789.") == text.npos) {
+		const size_t sign = text.front() == L'-' ? 1 : 0;
+		if (text.size() > sign && text.find_first_not_of(L"0123456789.", sign) == text.npos) {
 			const std::wstring number(text);
 			Vm::ExpressionParser parser(number, {});
 			result.literal = parser.Parse();
@@ -328,6 +343,9 @@ class DX12RecordingCondition
 		}
 		const auto context = vm.Context(iniNamespace);
 		bool propertiesValid = true;
+		if (readsVertexStride && (context.iniEvaluation != Vm::IniEvaluation::Runtime || context.requireDeclaredVariables ||
+			DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::InterpretIaStride)))
+			return vm.EvaluateBool(expression, iniNamespace);
 		if (!resourceDeclarations.empty()) {
 			if (context.iniEvaluation != Vm::IniEvaluation::Runtime || context.requireDeclaredVariables)
 				return vm.EvaluateBool(expression, iniNamespace);
@@ -352,6 +370,8 @@ class DX12RecordingCondition
 
 public:
 	using DrawVariable = std::pair<std::wstring, std::wstring>;
+
+	const std::vector<std::wstring> &NamedResources() const { return resourceDeclarations; }
 
 	bool CollectDrawVariables(std::vector<DrawVariable> &variables) const
 	{
@@ -403,6 +423,17 @@ public:
 			if (syntax->valid) {
 				result.CompileTerms(text, *syntax);
 				if (text.find(L"->") != text.npos) {
+					// The guard is fixed, but the current IA view can change at every draw.
+					const auto strideOperand = [](const Operand &operand) {
+						return operand.input == Input::Literal || operand.input == Input::VertexStride;
+					};
+					if (syntax->namedResources.empty() && !result.terms.empty() &&
+						std::ranges::all_of(result.terms, [&](const Term &term) {
+							return strideOperand(term.lhs) && strideOperand(term.rhs);
+						})) {
+						result.readsVertexStride = true;
+						return result;
+					}
 					const auto supported = [](const Operand &operand) {
 						return operand.input == Input::Literal || operand.input == Input::ResourceSize ||
 							operand.input == Input::ComputeSucceeded;

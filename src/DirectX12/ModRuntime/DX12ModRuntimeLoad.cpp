@@ -2693,6 +2693,26 @@ bool ResourceConfigLooksLikeBuffer(const Bunny::ResourceConfig &config)
 }
 
 
+void DX12RecordingResource::Prepare(const Bunny::ResourceConfig &config)
+{
+	format = ParseDx12ResourceFormat(config.format);
+	overridesLayout = !config.format.empty() || config.hasStride;
+	stride = !config.format.empty() ? migoto::DxgiFormatSize(format) : config.stride;
+	if (!config.recordingComputeResource)
+		return;
+
+	// Invalid scoped declarations must reject the view instead of falling
+	// through to a static upload with the same name.
+	auto &layout = recordingBuffer.emplace();
+	if (ResourceConfigLooksLikeBuffer(config) && config.filename.empty() && config.data.empty()) {
+		layout = ResolveModBufferLayout(config, 0);
+		if (!config.format.empty())
+			layout.stride = stride;
+		publish = config.publishRecordingComputeBuffer;
+		fullWrite = config.fullWriteComputeBuffer;
+	}
+}
+
 // Legacy DX12 data accepts a single optional 0x prefix and ignores whitespace.
 static bool ParseResourceHexBytes(std::wstring text, std::vector<unsigned char> &bytes)
 {
@@ -3222,7 +3242,15 @@ const std::vector<size_t> *DX12InterpretedTextureActionsPlan::SelectDrawActions(
 {
 	using Vm = MigotoCommandVmUtils;
 	using Store = Vm::VariableStore;
-	if (drawVariables.empty() || DX12RecordingVariants::Mask() || vm.initializing || !vm.Active() ||
+	// The comparison path still uses the original index-only selection cache.
+	constexpr unsigned comparisonFlags = static_cast<unsigned>(DX12RecordingVariants::Option::InterpretDrawTable) |
+		static_cast<unsigned>(DX12RecordingVariants::Option::LegacyPassLayoutCache) |
+		static_cast<unsigned>(DX12RecordingVariants::Option::ResolveBufferDeclarations) |
+		static_cast<unsigned>(DX12RecordingVariants::Option::InterpretPresent) |
+		static_cast<unsigned>(DX12RecordingVariants::Option::InterpretIaStride) |
+		static_cast<unsigned>(DX12RecordingVariants::Option::RepeatIaResourceLookup);
+	const unsigned otherVariants = DX12RecordingVariants::Mask() & ~comparisonFlags;
+	if (drawVariables.empty() || otherVariants || vm.initializing || !vm.Active() ||
 		std::ranges::any_of(vm.localScopes, [](const auto &scope) { return !scope.empty(); }))
 		return nullptr;
 
@@ -3273,6 +3301,62 @@ const std::vector<size_t> *DX12InterpretedTextureActionsPlan::SelectDrawActions(
 	return &entry.active;
 }
 
+std::optional<DX12PreparedIaSample> DX12PreparedIaSample::Compile(const Bunny::CommandListAction &action)
+{
+	using Text = Bunny::IniDocumentText;
+	const auto value = Text::Trim(action.value);
+	if (!MigotoIniCommandListUtils::StartsWithI(value, L"sample "))
+		return {};
+	DX12PreparedIaSample sample;
+	sample.destination = Text::Trim(action.resource);
+	sample.reuse = !_wcsicmp(value.c_str(), L"sample ib typed reuse");
+	sample.typed = sample.reuse || !_wcsicmp(value.c_str(), L"sample ib typed");
+	if (sample.typed || !_wcsicmp(value.c_str(), L"sample ib"))
+		return sample;
+
+	auto source = Text::Trim(value.substr(7));
+	constexpr std::wstring_view reuseSuffix = L" reuse";
+	sample.reuse = source.size() > reuseSuffix.size() &&
+		!_wcsicmp(source.c_str() + source.size() - reuseSuffix.size(), reuseSuffix.data());
+	if (sample.reuse)
+		source = Text::Trim(source.substr(0, source.size() - reuseSuffix.size()));
+	const auto suffix = source.find_first_of(L" \t");
+	if (suffix != std::wstring::npos) {
+		const auto count = Text::Trim(source.substr(suffix));
+		if (!MigotoIniCommandListUtils::ParseUnsignedSuffix(count, 0, &sample.rows) || !sample.rows)
+			return {};
+		source.resize(suffix);
+	}
+	Bunny::CommandListTarget target;
+	if (!Bunny::MigotoCommandListParser::ParseTarget(source, &target) ||
+		target.kind != Bunny::CommandListTargetKind::VertexBuffer || target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+		return {};
+	sample.vertexSlot = target.slot;
+	return sample;
+}
+
+static std::shared_ptr<const DX12RecordedDrawTable> RecordDrawTable(const std::vector<Bunny::CommandListAction> &actions)
+{
+	auto table = std::make_shared<DX12RecordedDrawTable>();
+	table->steps.resize(actions.size());
+	for (size_t i = 0; i < actions.size(); ++i) {
+		const auto &action = actions[i];
+		if (action.kind == Bunny::CommandListActionKind::ControlFlow)
+			continue;
+		auto &step = table->steps[i];
+		if (action.kind == Bunny::CommandListActionKind::SetShaderResource) {
+			step.target = action.target;
+			step.resource = action.resource;
+			step.literalSource = Bunny::DX12ResourceAliasStore::AliasTarget(action.resource).empty();
+			step.preserveSrvOnNull = action.preserveSrvOnNull;
+		} else {
+			step.drawIndex = table->draws.size();
+			table->draws.push_back(DX12ModIaReplacement::DrawCall::FromAction(action, action.args));
+		}
+	}
+	return table;
+}
+
 DX12InterpretedTextureActionsPlan BuildDx12InterpretedTextureActionsPlan(
 	const std::vector<Bunny::CommandListAction> &actions, bool computeParameters)
 {
@@ -3320,16 +3404,18 @@ DX12InterpretedTextureActionsPlan BuildDx12InterpretedTextureActionsPlan(
 				plan.parameters[index] = std::move(parameter);
 			}
 		}
-		if (action.kind == Bunny::CommandListActionKind::ResourceAssignment && !action.preparedResourceReference) {
-			const auto value = Bunny::IniDocumentText::Trim(action.value);
-			const bool reuse = !_wcsicmp(value.c_str(), L"sample ib typed reuse");
-			const bool typed = reuse || !_wcsicmp(value.c_str(), L"sample ib typed");
-			if (typed || !_wcsicmp(value.c_str(), L"sample ib")) {
-				if (plan.indexSamples.empty())
-					plan.indexSamples.resize(actions.size());
-				plan.indexSamples[index] = DX12PreparedIndexSample{
-					Bunny::IniDocumentText::Trim(action.resource), typed, reuse};
+		if (action.kind == Bunny::CommandListActionKind::ResourceAssignment && !action.preparedResourceReference &&
+			!action.poolReference && !action.bufferRegion) {
+			if (auto sample = DX12PreparedIaSample::Compile(action)) {
+				if (plan.iaSamples.empty())
+					plan.iaSamples.resize(actions.size());
+				plan.iaSamples[index] = std::move(sample);
 			}
+		}
+		if (action.kind == Bunny::CommandListActionKind::SetVertexBuffer) {
+			if (plan.vertexBindings.empty())
+				plan.vertexBindings.resize(actions.size());
+			plan.vertexBindings[index].push_back({action.target.slot, action.resource});
 		}
 		if (action.kind != Bunny::CommandListActionKind::ControlFlow)
 			continue;
@@ -3378,6 +3464,8 @@ DX12InterpretedTextureActionsPlan BuildDx12InterpretedTextureActionsPlan(
 			}
 		}
 	}
+	if (!plan.drawVariables.empty())
+		plan.drawTable = RecordDrawTable(actions);
 	return plan;
 }
 

@@ -90,8 +90,8 @@ void TestGpuIndexGate(ID3D12Device *device, bool typed = false)
 		}), "publish prepared shader slots and branch targets on initial load");
 	Require(commandSnapshot && std::any_of(commandSnapshot->commandListActionPlans.begin(),
 		commandSnapshot->commandListActionPlans.end(), [&](const auto &entry) {
-			return std::any_of(entry.second.indexSamples.begin(), entry.second.indexSamples.end(),
-				[&](const auto &op) { return op && op->typed == typed && op->reuse == typed &&
+			return std::any_of(entry.second.iaSamples.begin(), entry.second.iaSamples.end(),
+				[&](const auto &op) { return op && !op->vertexSlot && op->typed == typed && op->reuse == typed &&
 					!_wcsicmp(op->destination.c_str(), L"ResourceCaptured"); });
 		}), "the INI load prepares the index sample before recording");
 	Require(std::any_of(commandSnapshot->commandListActionPlans.begin(),
@@ -462,10 +462,14 @@ void TestGpuIndexGate(ID3D12Device *device, bool typed = false)
 			"[CustomShaderConsume]\ncs=consumer.cso\ncs-t0=ResourceControl\ncs-u0=ResourceOutput\n"
 			"dispatchindirect=ResourceControl,8\n"
 			"[CommandListCompute]\nrun=CustomShaderSelect\nif compute_dispatch_succeeded\nrun=CustomShaderConsume\nendif\n"
-			"[CommandListDraw]\nResourceInput=sample vb0 1 reuse\nrun_on_sample_change=CommandListCompute\n"
-			"gpu_draw_gate=ResourceControl\n";
+			"[CommandListDraw]\nResourceInput=sample vb0 1 reuse\nif ResourceInput->size == 40\n"
+			"run_on_sample_change=CommandListCompute\nendif\ngpu_draw_gate=ResourceControl\n";
 		Require(DX12ModRuntimeReload(DX12ModLoadReason::UserReload, ini.c_str()), "reload sampled compute commands");
 		DX12ModRefreshRuntimeStateAfterReload();
+		const auto reloaded = SnapshotCommandExecutionRuntimeShared();
+		Require(reloaded && reloaded->recordingResources.contains(L"ResourceInput") &&
+			!reloaded->recordingResources.contains(L"ResourceGpuRules") && !reloaded->conditionResources.empty(),
+			"rebuild recording keys and condition declarations on F10");
 		List sample(wrapped.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
 		auto *list = sample.list.Get();
 		auto *native = static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(list));

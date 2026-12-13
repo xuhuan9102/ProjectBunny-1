@@ -1,3 +1,67 @@
+static void TestDirectPassLayoutCache(ID3D12Device *wrapped, ID3D12RootSignature *root)
+{
+	using Compiler = Bunny::DX12CustomShaderCompile;
+	const auto compile = [](const std::string &source, const char *profile) {
+		std::string diagnostics;
+		// DXC takes a virtual filename for this in-memory source.
+		auto code = Compiler::CompileReplacementDxil(source, L"./layout.hlsl", profile, diagnostics);
+		Require(bool(code), diagnostics.empty() ? "compile pass-layout shader" : diagnostics.c_str());
+		return code;
+	};
+	const auto vs = compile("float4 main(uint id:SV_VertexID):SV_Position {return float4(id,0,0,1);}", "vs_6_0");
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+	Bunny::DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc(
+		{}, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, nullptr, &desc);
+	desc.pRootSignature = root;
+	desc.VS = {vs.data, vs.size};
+	desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	std::array<ComPtr<ID3D12PipelineState>, 20> owners;
+	std::array<ID3D12PipelineState *, 20> pipelines{};
+	for (size_t i = 0; i < owners.size(); ++i) {
+		const std::string source = "Texture2D<float4> image:register(t0); float4 main():SV_Target {return " +
+			std::string(i % 2 ? "image.Load(int3(0,0,0))+" : "") + std::to_string(i) + ".0;}";
+		const auto ps = compile(source, "ps_6_0");
+		desc.PS = {ps.data, ps.size};
+		Check(wrapped->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&owners[i])));
+		pipelines[i] = DX12WrapperRuntimeUtils::UnwrapPipelineState(owners[i].Get());
+	}
+	const auto query = [&] {
+		for (size_t i = 0; i < pipelines.size(); ++i) {
+			const auto layout = DX12GetDirectDrawPassLayout(pipelines[i]);
+			Require(layout.colorTargets == 1 && layout.pixelReflected && layout.pixelTextures == i % 2,
+				"preserve each pipeline's slot mask, including a successful empty mask");
+		}
+	};
+	const auto previous = DX12RecordingVariants::Mask();
+	using Clock = std::chrono::steady_clock;
+	constexpr unsigned legacy = static_cast<unsigned>(DX12RecordingVariants::Option::LegacyPassLayoutCache);
+	for (const unsigned mask : {legacy, 0u}) {
+		DX12RecordingVariants::Set(mask);
+		query();
+		const UINT before = DX12DirectDraw::auditedPassReflections.load();
+		const auto start = Clock::now();
+		for (unsigned pass = 0; pass < 8; ++pass)
+			query();
+		const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+		const UINT reflections = DX12DirectDraw::auditedPassReflections.load() - before;
+		printf("20 PSOs x 8 passes, mask=%u reflections=%u time=%.3f ms\n", mask, reflections, ms);
+		Require(reflections == (mask ? 8 * pipelines.size() : 0),
+			"repeated visits beyond 16 live pipelines reuse their own reflection");
+	}
+	const UINT before = DX12DirectDraw::auditedPassReflections.load();
+	DX12DirectDrawPassLayout otherThread;
+	std::thread reader([&] { otherThread = DX12GetDirectDrawPassLayout(pipelines[1]); });
+	reader.join();
+	Require(otherThread.pixelReflected && otherThread.pixelTextures == 1 &&
+		DX12DirectDraw::auditedPassReflections.load() == before, "another recording thread shares live PSO layouts");
+	owners.back().Reset();
+	DX12ModRunPresentMaintenance();
+	Require(!gPsoRecords.contains(pipelines.back()), "the pass layout does not keep a retired PSO alive");
+	Require(DX12GetDirectDrawPassLayout(pipelines[1]).pixelTextures == 1 &&
+		DX12DirectDraw::auditedPassReflections.load() == before, "unrelated retirement keeps the other masks valid");
+	DX12RecordingVariants::Set(previous);
+}
+
 void TestDirectSrvSlotLifetime(ID3D12Device *device)
 {
 	ComPtr<ID3D12Device> wrapped = device;
@@ -117,6 +181,7 @@ void TestDirectSrvSlotLifetime(ID3D12Device *device)
 	Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rootBytes, nullptr));
 	ComPtr<ID3D12RootSignature> root;
 	Check(device->CreateRootSignature(0, rootBytes->GetBufferPointer(), rootBytes->GetBufferSize(), IID_PPV_ARGS(&root)));
+	TestDirectPassLayoutCache(wrapped.Get(), root.Get());
 	constexpr char source[] =
 		"Buffer<uint> input:register(t0); RWByteAddressBuffer output:register(u0);"
 		"[numthreads(1,1,1)]void main(){output.Store(0,input[0]);}";

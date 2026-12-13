@@ -19,10 +19,16 @@ enum class Option : unsigned {
 	LookupBarrierResources = 1024,
 	FullGenerationLookup = 2048,
 	GenericDrawForwarding = 4096,
+	InterpretDrawTable = 8192,
+	LegacyPassLayoutCache = 16384,
+	ResolveBufferDeclarations = 32768,
+	InterpretPresent = 65536,
+	InterpretIaStride = 131072,
+	RepeatIaResourceLookup = 262144,
 };
 
 inline constexpr unsigned modVisibleMask = 15;
-inline constexpr unsigned allowedMask = 8191;
+inline constexpr unsigned allowedMask = 524287;
 inline std::atomic<uint64_t> state{0};
 
 inline uint64_t State() { return state.load(std::memory_order_acquire); }

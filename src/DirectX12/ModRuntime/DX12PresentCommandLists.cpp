@@ -2,8 +2,48 @@
 
 class DX12PresentInputs;
 
+struct DX12PresentPhasePlan
+{
+	DX12InterpretedTextureActionsPlan actions;
+	std::vector<std::wstring> assignmentKeys;
+
+	explicit DX12PresentPhasePlan(const std::vector<Bunny::CommandListAction> &phase)
+		: actions(BuildDx12InterpretedTextureActionsPlan(phase))
+	{
+		for (size_t i = 0; i < phase.size(); ++i) {
+			if (phase[i].kind != Bunny::CommandListActionKind::VariableAssignment)
+				continue;
+			if (assignmentKeys.empty())
+				assignmentKeys.resize(phase.size());
+			assignmentKeys[i] = MigotoCommandVmUtils::ExtractVariableName(phase[i].key);
+		}
+	}
+
+	bool Apply(MigotoCommandVmUtils::State &vm, size_t &index, const Bunny::CommandListAction &action) const
+	{
+		if (action.kind == Bunny::CommandListActionKind::VariableAssignment) {
+			if (vm.Active()) {
+				DX12_PROF_STAGE_SCOPE(ModVmAssignVariable);
+				vm.AssignExpression(assignmentKeys[index], action.value, action.iniNamespace);
+			}
+			return true;
+		}
+		return actions.ApplyComputeAction(vm, index, action);
+	}
+};
+
+// Preserve the shared VM across pre/post and recursive calls. Only the
+// instruction metadata is prepared, never the value of a frame variable.
+struct DX12PresentList : Bunny::CpuCommandList
+{
+	DX12PresentPhasePlan prePlan, postPlan;
+
+	explicit DX12PresentList(Bunny::CpuCommandList &&list)
+		: Bunny::CpuCommandList(std::move(list)), prePlan(pre), postPlan(post) {}
+};
+
 struct DX12PresentProgram {
-	Bunny::CpuCommandLists lists;
+	std::unordered_map<std::wstring, DX12PresentList> lists;
 	DX12CustomShaderElementMap elements;
 	std::shared_ptr<const Bunny::CommandFrameLimits> frameLimits;
 	DX12PresentInputs *inputs = nullptr;
@@ -387,7 +427,9 @@ std::shared_ptr<DX12PresentProgram> BuildDx12PresentProgram(const Bunny::IniDocu
 	}
 	readsGameIa = false;
 	program->frameLimits = std::move(frameLimits);
-	program->lists = std::move(lists);
+	program->lists.reserve(lists.size());
+	for (auto &[name, list] : lists)
+		program->lists.try_emplace(name, std::move(list));
 	return program;
 }
 
@@ -516,7 +558,14 @@ bool DX12ModRunPresentPhase(IDXGISwapChain *swapChain, DX12PresentCall &call, bo
 			ApplyDx12CommandVmAction(vm, action, false, program.frameLimits.get());
 		}
 	};
-	Bunny::RunCpuCommandPhase(program.lists, L"present", post, [](const auto &) { return true; }, apply, 0, runChild);
+	const bool prepared = !DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::InterpretPresent);
+	const auto prepare = [prepared](const DX12PresentList &list, bool childPost, MigotoCommandVmUtils::State &vm,
+		size_t &index, const Bunny::CommandListAction &action) {
+		return prepared && (childPost ? list.postPlan : list.prePlan).Apply(vm, index, action);
+	};
+	Bunny::RunPhasedCommandList(program.lists, L"present", post,
+		[](DX12PresentList &list) -> Bunny::CommandListExecution & { return list; },
+		[](const auto &) { return true; }, apply, 0, runChild, prepare);
 	if (records.empty())
 		return false;
 	return DX12PresentOverlayCompose(swapChain, std::move(records), !post);

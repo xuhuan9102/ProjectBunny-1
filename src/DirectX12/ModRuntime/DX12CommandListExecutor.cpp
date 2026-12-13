@@ -1523,16 +1523,21 @@ bool AppendResourceViewsForCommandList(
 	ID3D12Device *device, ID3D12GraphicsCommandList *commandList, const DX12IaHashState &iaState,
 	const std::wstring &indexResource,
 	const std::vector<DX12CompiledVertexResourceBinding> &vertexResources,
-	DX12ModIaReplacement *replacement, const DX12CustomComputeSession *computeSession)
+	DX12ModIaReplacement *replacement, const DX12CustomComputeSession *computeSession,
+	std::span<DX12RecordingComputeBuffer *const> computeBindings)
 {
 	if (!device || !commandList || !replacement)
 		return false;
 
+	const auto findBuffer = [&](size_t i) {
+		return computeBindings.size() == vertexResources.size() ? computeBindings[i] :
+			DX12FindComputeVertexBuffer(commandList, computeSession, vertexResources[i].resource);
+	};
 	if (!indexResource.empty())
 		EnsureLoadedResourceForCommandList(device, indexResource);
-	for (const auto &item : vertexResources) {
-		if (!DX12FindComputeVertexBuffer(commandList, computeSession, item.resource))
-			EnsureLoadedResourceForCommandList(device, item.resource);
+	for (size_t i = 0; i < vertexResources.size(); ++i) {
+		if (!findBuffer(i))
+			EnsureLoadedResourceForCommandList(device, vertexResources[i].resource);
 	}
 
 	bool changed = false;
@@ -1587,11 +1592,12 @@ bool AppendResourceViewsForCommandList(
 				replacement->vertexBuffers.swap(resized);
 			}
 
-			for (const auto &item : vertexResources) {
+			for (size_t i = 0; i < vertexResources.size(); ++i) {
+				const auto &item = vertexResources[i];
 				DX12IaResourceViewSnapshot snapshot;
 				const DX12IaBufferHash *sourceSlot = FindIaVertexSlot(iaState, item.slot);
 				UINT64 byteOffset = 0;
-				if (auto *written = DX12FindComputeVertexBuffer(commandList, computeSession, item.resource)) {
+				if (auto *written = findBuffer(i)) {
 					const UINT bufferStride = written->view.format == DXGI_FORMAT_UNKNOWN ? written->view.stride : 0;
 					const UINT stride = bufferStride ? bufferStride : (sourceSlot ? sourceSlot->vertexView.StrideInBytes : 0);
 					if (!written->view.resource || !stride || written->view.byteWidth > UINT_MAX || written->view.byteWidth % stride)

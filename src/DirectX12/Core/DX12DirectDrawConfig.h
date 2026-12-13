@@ -13,6 +13,7 @@ inline constexpr GUID LogicalHeapCount{0x823016ad, 0x87fa, 0x4799, {0x9b, 0x28, 
 inline constexpr GUID NativeRootBlob{0xe8e00a5b, 0xd06e, 0x4857, {0xaf, 0xad, 0xf4, 0x74, 0xdb, 0x61, 0x40, 0xe3}};
 #ifdef PROJECTBUNNY_DX12_AUDIT
 inline std::atomic<UINT> auditedBatches{0};
+inline std::atomic<UINT> auditedPassReflections{0};
 inline std::atomic<UINT> auditedSlotWrites{0};
 inline std::atomic<UINT> auditedVertexSampleCopies{0};
 #endif

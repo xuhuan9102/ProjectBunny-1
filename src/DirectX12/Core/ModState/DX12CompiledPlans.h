@@ -93,11 +93,32 @@ public:
 inline std::unordered_map<std::wstring, DX12CompiledCommandListPlan> gCompiledCommandListPlans;
 
 
-struct DX12PreparedIndexSample
+struct DX12PreparedIaSample
 {
 	std::wstring destination;
 	bool typed = false;
 	bool reuse = false;
+	std::optional<UINT> vertexSlot;
+	UINT rows = 0;
+
+	static std::optional<DX12PreparedIaSample> Compile(const Bunny::CommandListAction &action);
+};
+
+// A selection contains indices into the immutable sequence. No device objects,
+// descriptors, or frame-local vertex addresses survive in the table.
+struct DX12RecordedDrawTable
+{
+	struct Step
+	{
+		Bunny::CommandListTarget target;
+		std::wstring resource;
+		bool preserveSrvOnNull = false;
+		bool literalSource = false;
+		size_t drawIndex = SIZE_MAX;
+	};
+
+	std::vector<Step> steps;
+	std::vector<DX12ModIaReplacement::DrawCall> draws;
 };
 
 
@@ -119,7 +140,9 @@ public:
 	std::vector<size_t> inactiveBranchTargets;
 	std::vector<std::optional<DX12RecordingCondition>> conditions;
 	std::vector<std::optional<DX12PreparedComputeParameter>> parameters;
-	std::vector<std::optional<DX12PreparedIndexSample>> indexSamples;
+	std::vector<std::optional<DX12PreparedIaSample>> iaSamples;
+	std::vector<std::vector<DX12CompiledVertexResourceBinding>> vertexBindings;
+	std::shared_ptr<const DX12RecordedDrawTable> drawTable;
 	std::vector<std::shared_ptr<const Bunny::CommandListConfig>> runTargets;
 	std::vector<DX12RecordingCondition::DrawVariable> drawVariables;
 	static constexpr size_t MaxDrawVariables = 64;

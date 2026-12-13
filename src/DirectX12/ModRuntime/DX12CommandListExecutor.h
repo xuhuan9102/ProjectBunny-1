@@ -23,6 +23,7 @@
 #include "DX12DrawTextureCaptureUtils.h"
 #include "DX12TextureOverrideMatching.h"
 
+#include <span>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -45,7 +46,8 @@ bool AppendResourceViewsForCommandList(
 	const DX12IaHashState &iaState,
 	const std::wstring &indexResource,
 	const std::vector<DX12CompiledVertexResourceBinding> &vertexResources,
-	DX12ModIaReplacement *replacement, const DX12CustomComputeSession *computeSession = nullptr);
+	DX12ModIaReplacement *replacement, const DX12CustomComputeSession *computeSession = nullptr,
+	std::span<DX12RecordingComputeBuffer *const> computeBindings = {});
 
 bool ApplyPendingResourceViewsForCommandList(
 	ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
@@ -766,13 +768,32 @@ public:
 		MarkChanged();
 	}
 
+	void AppendVertexBinding(const Bunny::CommandListAction &action, const DX12InterpretedTextureActionsPlan *plan,
+		size_t index)
+	{
+		if (!mReplacement)
+			return;
+		if (plan && !plan->vertexBindings.empty() &&
+			!DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::InterpretDrawTable))
+			AppendResourceViews(L"", plan->vertexBindings[index]);
+		else
+			AppendResourceViews(L"", {{action.target.slot, action.resource}});
+	}
+
 	void AppendResourceViews(
 		const std::wstring &indexResource,
 		const std::vector<DX12CompiledVertexResourceBinding> &vertexResources)
 	{
 		if (!indexResource.empty() || !vertexResources.empty())
 			InvalidateTargetCaches();
-		ApplyIaStateResourceOverrides(indexResource, vertexResources);
+		DX12_PROF_STAGE_SCOPE(DrawModIaResourceViews);
+		std::array<DX12RecordingComputeBuffer *, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> bindings;
+		std::span<DX12RecordingComputeBuffer *> resolved;
+		// Deferred views can be replayed after more commands change their sources.
+		if (mDevice && !mPendingResourceViews && vertexResources.size() <= bindings.size() &&
+			!DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::RepeatIaResourceLookup))
+			resolved = {bindings.data(), vertexResources.size()};
+		ApplyIaStateResourceOverrides(indexResource, vertexResources, resolved);
 		if (mPendingResourceViews) {
 			const bool scoped = std::any_of(vertexResources.begin(), vertexResources.end(), [this](const auto &binding) {
 				return DX12FindComputeVertexBuffer(mCommandList, mComputeSession.get(), binding.resource);
@@ -786,12 +807,14 @@ public:
 			mPendingResourceViews->clear();
 		}
 		mChanged |= AppendResourceViewsForCommandList(
-			mDevice, mCommandList, mCurrentIaState, indexResource, vertexResources, mReplacement, mComputeSession.get());
+			mDevice, mCommandList, mCurrentIaState, indexResource, vertexResources, mReplacement, mComputeSession.get(),
+			mReloadGeneration == DX12ModGetReloadGenerationFast() ? resolved : std::span<DX12RecordingComputeBuffer *>{});
 	}
 
 	void ApplyIaStateResourceOverrides(
 		const std::wstring &indexResource,
-		const std::vector<DX12CompiledVertexResourceBinding> &vertexResources)
+		const std::vector<DX12CompiledVertexResourceBinding> &vertexResources,
+		std::span<DX12RecordingComputeBuffer *> resolved)
 	{
 		if (!mDevice)
 			return;
@@ -817,10 +840,15 @@ public:
 			}
 		}
 
-		for (const DX12CompiledVertexResourceBinding &item : vertexResources) {
-			if (item.slot >= 32)
+		for (size_t i = 0; i < vertexResources.size(); ++i) {
+			const auto &item = vertexResources[i];
+			if (item.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT && resolved.empty())
 				continue;
-			const auto *written = DX12FindComputeVertexBuffer(mCommandList, mComputeSession.get(), item.resource);
+			auto *written = DX12FindComputeVertexBuffer(mCommandList, mComputeSession.get(), item.resource);
+			if (!resolved.empty())
+				resolved[i] = written;
+			if (item.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
+				continue;
 			observedDynamicCommandState |= written != nullptr;
 			const auto resource = written ? DX12LoadedResourceRead{} : EnsureLoadedResourceForPreSkin(mDevice, item.resource);
 			if (!written && (!resource || !resource->resource))
@@ -883,7 +911,7 @@ public:
 	bool ApplySetDescriptorResourceAction(
 		const Bunny::CommandListTarget &target,
 		const std::wstring &resourceName,
-		bool preserveSrvOnNull = false)
+		bool preserveSrvOnNull = false, bool preparedSource = false)
 	{
 		if ((target.kind != Bunny::CommandListTargetKind::ShaderResource &&
 		     target.kind != Bunny::CommandListTargetKind::ConstantBuffer &&
@@ -907,8 +935,9 @@ public:
 			 target.stage == Bunny::CommandListShaderStage::Vertex);
 		if (graphicsSrv)
 			observedDynamicCommandState = true;
-		const auto reference = graphicsSrv ? DX12ComputeResourceRef::Capture(resourceName) : DX12ComputeResourceRef{};
-		const auto &source = graphicsSrv ? reference.name : resourceName;
+		const bool resolve = graphicsSrv && (!preparedSource || gResourceAliases.HasAny());
+		const auto reference = resolve ? DX12ComputeResourceRef::Capture(resourceName) : DX12ComputeResourceRef{};
+		const auto &source = resolve ? reference.name : resourceName;
 		const auto discardSlotPatch = [&] {
 			if (!graphicsSrv)
 				return;
@@ -930,7 +959,7 @@ public:
 		};
 		if (graphicsSrv && !_wcsicmp(source.c_str(), L"null")) {
 			// DX11 handles a literal EMPTY source before testing unless_null.
-			if (!preserveSrvOnNull || !_wcsicmp(reference.view.c_str(), L"null"))
+			if (!preserveSrvOnNull || !resolve || !_wcsicmp(reference.view.c_str(), L"null"))
 				unbind();
 			return true;
 		}
@@ -2126,17 +2155,43 @@ public:
 		}
 	}
 
+	void ApplyIaSample(const DX12PreparedIaSample &sample, Bunny::ResourceCopyAdmission &admission,
+		const DrawCallParameters &call)
+	{
+		if (!sample.vertexSlot) {
+			ApplyIndexSample(sample.destination, sample.typed, sample.reuse, admission, call);
+			return;
+		}
+		const auto *runtime = mCommandList ? DX12CommandListRuntime::GetStatePtrFast(mCommandList) : nullptr;
+		if (!mDevice || !runtime)
+			return;
+		EnsureComputeSession();
+		const UINT slot = *sample.vertexSlot;
+		auto view = runtime->ia.vertexBuffers[slot];
+		if (sample.rows && view.StrideInBytes)
+			view.SizeInBytes = sample.rows <= view.SizeInBytes / view.StrideInBytes ? sample.rows * view.StrideInBytes : 0;
+		if (runtime->ia.hasVertexBuffer[slot] && DX12SampleCustomComputeVertexBuffer(
+			mDevice, mCommandList, sample.destination, view, *mComputeSession, &admission, sample.reuse)) {
+			mChanged = true;
+		} else if (!admission.PreserveOnFailure()) {
+			mComputeSession->snapshots.insert_or_assign(Bunny::IniDocumentText::ToLower(sample.destination), DX12ComputeBufferSnapshot{});
+			DX12_PROF_COUNT("Rm.DirectDrawVertexStreamRejected");
+		}
+	}
+
 	void ApplyPlannedResourceAssignment(const Bunny::CommandListAction &action,
 		const DX12InterpretedTextureActionsPlan *plan, size_t index)
 	{
 		const auto &snapshot = GetTextureOverrideRuntimeSnapshot();
-		const auto *sample = plan && !plan->indexSamples.empty() && plan->indexSamples[index] ?
-			&*plan->indexSamples[index] : nullptr;
+		const auto *sample = plan && !plan->iaSamples.empty() && plan->iaSamples[index] ?
+			&*plan->iaSamples[index] : nullptr;
+		if (sample && sample->vertexSlot && DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::InterpretDrawTable))
+			sample = nullptr;
 		ApplyResourceAssignment(action, snapshot ? snapshot->frameLimits.get() : nullptr, mVm, sample);
 	}
 
 	void ApplyResourceAssignment(const Bunny::CommandListAction &action, const Bunny::CommandFrameLimits *limits,
-		MigotoCommandVmUtils::State &vm, const DX12PreparedIndexSample *sample = nullptr)
+		MigotoCommandVmUtils::State &vm, const DX12PreparedIaSample *sample = nullptr)
 	{
 		if (action.kind != Bunny::CommandListActionKind::ResourceAssignment || action.value.empty())
 			return;
@@ -2146,7 +2201,7 @@ public:
 		if (!mExecuteCommands)
 			return;
 		if (sample) {
-			ApplyIndexSample(sample->destination, sample->typed, sample->reuse, admission, vm.call);
+			ApplyIaSample(*sample, admission, vm.call);
 			return;
 		}
 		if (action.bufferRegion) {
@@ -2184,46 +2239,9 @@ public:
 			TryAssignTexture(action, admission))
 			return;
 		const auto value = Bunny::IniDocumentText::Trim(action.value);
-		const bool reuseIndexSample = !_wcsicmp(value.c_str(), L"sample ib typed reuse");
-		const bool typedIndexSample = reuseIndexSample || !_wcsicmp(value.c_str(), L"sample ib typed");
-		if (typedIndexSample || !_wcsicmp(value.c_str(), L"sample ib")) {
-			ApplyIndexSample(Bunny::IniDocumentText::Trim(action.resource), typedIndexSample, reuseIndexSample, admission, vm.call);
-			return;
-		}
 		if (MigotoIniCommandListUtils::StartsWithI(value, L"sample ")) {
-			Bunny::CommandListTarget target;
-			const auto *runtime = mCommandList ? DX12CommandListRuntime::GetStatePtrFast(mCommandList) : nullptr;
-			auto source = Bunny::IniDocumentText::Trim(value.substr(7));
-			constexpr std::wstring_view reuseSuffix = L" reuse";
-			const bool reuse = source.size() > reuseSuffix.size() &&
-				!_wcsicmp(source.c_str() + source.size() - reuseSuffix.size(), reuseSuffix.data());
-			if (reuse)
-				source = Bunny::IniDocumentText::Trim(source.substr(0, source.size() - reuseSuffix.size()));
-			UINT rows = 0;
-			const auto suffix = source.find_first_of(L" \t");
-			if (suffix != std::wstring::npos) {
-				const auto count = Bunny::IniDocumentText::Trim(source.substr(suffix));
-				if (!MigotoIniCommandListUtils::ParseUnsignedSuffix(count, 0, &rows) || !rows)
-					return;
-				source.resize(suffix);
-			}
-			if (!mExecuteCommands || !mDevice || !runtime ||
-				!Bunny::MigotoCommandListParser::ParseTarget(source, &target) ||
-				target.kind != Bunny::CommandListTargetKind::VertexBuffer || target.slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
-				return;
-			EnsureComputeSession();
-			const auto name = Bunny::IniDocumentText::Trim(action.resource);
-			auto view = runtime->ia.vertexBuffers[target.slot];
-			if (rows && view.StrideInBytes)
-				view.SizeInBytes = rows <= view.SizeInBytes / view.StrideInBytes ? rows * view.StrideInBytes : 0;
-			if (runtime->ia.hasVertexBuffer[target.slot] && DX12SampleCustomComputeVertexBuffer(
-				mDevice, mCommandList, name, view, *mComputeSession, &admission, reuse)) {
-				observedDynamicCommandState = true;
-				mChanged = true;
-			} else if (!admission.PreserveOnFailure()) {
-				mComputeSession->snapshots.insert_or_assign(Bunny::IniDocumentText::ToLower(name), DX12ComputeBufferSnapshot{});
-				DX12_PROF_COUNT("Rm.DirectDrawVertexStreamRejected");
-			}
+			if (const auto parsed = DX12PreparedIaSample::Compile(action))
+				ApplyIaSample(*parsed, admission, vm.call);
 			return;
 		}
 		const bool explicitCopy = MigotoIniCommandListUtils::StartsWithI(value, L"copy ");
@@ -2312,6 +2330,18 @@ public:
 	bool PrepareGameShader(const Bunny::DX12CustomShaderElementSpec &spec);
 	void RunDynamicDrawPhase(const Bunny::DynamicShaderDrawMatch &match, bool post);
 	bool PrepareDeferredPresetDraw(const Bunny::PhasedCommandList &body, DX12ModIaReplacement::CustomElementRecord &record);
+
+	void ReplayDrawTable(const DX12RecordedDrawTable &table, const std::vector<size_t> &selected)
+	{
+		DX12_PROF_COUNT("Rm.RecordedDrawTableReplays");
+		for (const size_t index : selected) {
+			const auto &step = table.steps[index];
+			if (step.drawIndex != SIZE_MAX)
+				AppendOrderedDraw(table.draws[step.drawIndex]);
+			else
+				ApplySetDescriptorResourceAction(step.target, step.resource, step.preserveSrvOnNull, step.literalSource);
+		}
+	}
 
 	void RunCommandList(
 		const Bunny::CommandListConfig &commandList, int depth, bool includePost,
@@ -2471,12 +2501,17 @@ public:
 		if (actionPlan && mReplacement) {
 			if (const auto *selected = actionPlan->SelectDrawActions(commandList.actions, mVm, mReloadGeneration)) {
 				observedDynamicCommandState = true;
-				for (const size_t index : *selected) {
-					const auto &action = commandList.actions[index];
-					if (action.kind == Bunny::CommandListActionKind::SetShaderResource)
-						ApplySetDescriptorResourceAction(action.target, action.resource, action.preserveSrvOnNull);
-					else
-						AppendDraw(action);
+				if (actionPlan->drawTable &&
+					!DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::InterpretDrawTable)) {
+					ReplayDrawTable(*actionPlan->drawTable, *selected);
+				} else {
+					for (const size_t index : *selected) {
+						const auto &action = commandList.actions[index];
+						if (action.kind == Bunny::CommandListActionKind::SetShaderResource)
+							ApplySetDescriptorResourceAction(action.target, action.resource, action.preserveSrvOnNull);
+						else
+							AppendDraw(action);
+					}
 				}
 				LeaveCommandList();
 				return;
@@ -2521,10 +2556,7 @@ public:
 					AppendResourceViews(action.resource, std::vector<DX12CompiledVertexResourceBinding>());
 				break;
 			case Bunny::CommandListActionKind::SetVertexBuffer:
-				if (mReplacement)
-					AppendResourceViews(
-						L"", std::vector<DX12CompiledVertexResourceBinding>{
-							{ action.target.slot, action.resource }});
+				AppendVertexBinding(action, actionPlan, index);
 				break;
 			case Bunny::CommandListActionKind::SetShaderResource:
 				ApplySetDescriptorResourceAction(action.target, action.resource, action.preserveSrvOnNull);
@@ -2641,10 +2673,7 @@ public:
 				AppendResourceViews(action.resource, std::vector<DX12CompiledVertexResourceBinding>());
 			break;
 		case Bunny::CommandListActionKind::SetVertexBuffer:
-			if (mReplacement)
-				AppendResourceViews(
-					L"", std::vector<DX12CompiledVertexResourceBinding>{
-						{ action.target.slot, action.resource }});
+			AppendVertexBinding(action, plan, index);
 			break;
 		case Bunny::CommandListActionKind::SetShaderResource:
 			ApplySetDescriptorResourceAction(action.target, action.resource, action.preserveSrvOnNull);

@@ -325,8 +325,9 @@ void TestSparseDrawScene(ID3D12Device *device)
 						"[ResourceSparseNativePalette]\ntype=StructuredBuffer\nstride=4\n"
 						"[ResourceSparseSkinned]\ntype=RWStructuredBuffer\nstride=4\narray=6\ncompute_scope=recording\n"
 						"[ResourceBonesSecond]\nfilename=" << name << "-second.dds\n"
-						"[CommandListSparseDrawPair]\nvs-t0=ResourceBones\ndrawindexed=3,0,0\n"
-						"vs-t0=ResourceBonesSecond\ndrawindexed=3,0,0\n";
+						"[Constants]\nglobal $pair = 1\n"
+						"[CommandListSparseDrawPair]\nif $pair == 1\nvs-t0=ResourceBones\ndrawindexed=3,0,0\n"
+						"vs-t0=ResourceBonesSecond\ndrawindexed=3,0,0\nendif\n";
 				}
 				for (UINT object = 0; object < drawCount; object += interval) {
 					ini << "[TextureOverrideObject" << std::dec << object << "]\nhash=" << std::hex << indexHashes[object]

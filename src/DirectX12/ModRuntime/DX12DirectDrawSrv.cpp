@@ -10,6 +10,7 @@
 #include <string_view>
 #include <tuple>
 #include <wrl/implements.h>
+#include <wrl/wrappers/corewrappers.h>
 
 using Microsoft::WRL::ComPtr;
 using Patch = DX12ModIaReplacement::DrawSrvTablePatch;
@@ -897,37 +898,75 @@ struct DirectTexturePassSample
 	bool operator==(const DirectTexturePassSample &) const = default;
 };
 
-DX12DirectDrawPassLayout ReadPassLayout(ID3D12PipelineState *pipeline)
+std::optional<UINT64> ReflectPixelTextures(const std::vector<unsigned char> &pixelShader)
 {
-	DX12DirectDrawPassLayout layout;
-	std::vector<unsigned char> pixelShader;
-	AcquireSRWLockShared(&gModLock);
-	const auto pso = gPsoRecords.find(pipeline);
-	if (pso != gPsoRecords.end() && pso->second.kind == DX12PsoKind::Graphics) {
-		const auto &desc = pso->second.graphicsDesc;
-		layout.colorTargets = desc.NumRenderTargets;
-		layout.depthFormat = desc.DSVFormat;
-		layout.depthWrite = desc.DepthStencilState.DepthWriteMask;
-		pixelShader = pso->second.psBytecode;
-	}
-	ReleaseSRWLockShared(&gModLock);
+	DX12_PROF_COUNT("Rm.DirectDrawPassReflections");
+#ifdef PROJECTBUNNY_DX12_AUDIT
+	DX12DirectDraw::auditedPassReflections.fetch_add(1, std::memory_order_relaxed);
+#endif
 	ComPtr<ID3D12ShaderReflection> reflection;
 	D3D12_SHADER_DESC desc{};
-	if (pixelShader.empty() || FAILED(Bunny::DX12CustomShaderCompile::Reflect(
-			pixelShader.data(), pixelShader.size(), &reflection)) || FAILED(reflection->GetDesc(&desc)))
-		return layout;
+	if (FAILED(Bunny::DX12CustomShaderCompile::Reflect(pixelShader.data(), pixelShader.size(), &reflection)) ||
+		FAILED(reflection->GetDesc(&desc)))
+		return {};
+	UINT64 textures = 0;
 	for (UINT index = 0; index < desc.BoundResources; ++index) {
 		D3D12_SHADER_INPUT_BIND_DESC binding{};
 		if (FAILED(reflection->GetResourceBindingDesc(index, &binding)))
-			return layout;
+			return {};
 		if (binding.Space || binding.Type != D3D_SIT_TEXTURE || binding.BindPoint >= 64)
 			continue;
 		const UINT count = binding.BindCount ? (std::min)(binding.BindCount, 64u - binding.BindPoint) :
 			64u - binding.BindPoint;
 		for (UINT offset = 0; offset < count; ++offset)
-			layout.pixelTextures |= UINT64{1} << (binding.BindPoint + offset);
+			textures |= UINT64{1} << (binding.BindPoint + offset);
 	}
-	layout.pixelReflected = true;
+	return textures;
+}
+
+DX12DirectDrawPassLayout ReadPassLayout(ID3D12PipelineState *pipeline, bool cacheOnPipeline)
+{
+	DX12DirectDrawPassLayout layout;
+	std::vector<unsigned char> pixelShader;
+	const UINT64 generation = DX12ModGetReloadGenerationFast();
+	{
+		const auto lock = Microsoft::WRL::Wrappers::SRWLock::LockShared(&gModLock);
+		const auto found = gPsoRecords.find(pipeline);
+		if (found == gPsoRecords.end() || found->second.kind != DX12PsoKind::Graphics)
+			return layout;
+		const auto &pso = found->second;
+		layout.colorTargets = pso.graphicsDesc.NumRenderTargets;
+		layout.depthFormat = pso.graphicsDesc.DSVFormat;
+		layout.depthWrite = pso.graphicsDesc.DepthStencilState.DepthWriteMask;
+		if (pso.psBytecode.empty())
+			return layout;
+		if (cacheOnPipeline && (pso.directPixelTextures || pso.failedReflectionGeneration == generation)) {
+			layout.pixelTextures = pso.directPixelTextures.value_or(0);
+			layout.pixelReflected = pso.directPixelTextures.has_value();
+			return layout;
+		}
+		pixelShader = pso.psBytecode;
+	}
+
+	// DXC may take milliseconds. Reflect outside the registry lock, then
+	// verify the shader again in case this address was retired and reused.
+	auto textures = ReflectPixelTextures(pixelShader);
+	if (cacheOnPipeline) {
+		const auto lock = Microsoft::WRL::Wrappers::SRWLock::LockExclusive(&gModLock);
+		const auto found = gPsoRecords.find(pipeline);
+		if (found == gPsoRecords.end() || found->second.kind != DX12PsoKind::Graphics ||
+			found->second.psBytecode != pixelShader)
+			return {};
+		auto &pso = found->second;
+		if (textures)
+			pso.directPixelTextures = textures;
+		else if (pso.directPixelTextures)
+			textures = pso.directPixelTextures;
+		else if (generation == DX12ModGetReloadGenerationFast())
+			pso.failedReflectionGeneration = generation;
+	}
+	layout.pixelTextures = textures.value_or(0);
+	layout.pixelReflected = textures.has_value();
 	return layout;
 }
 
@@ -988,6 +1027,10 @@ DX12DirectDrawPassLayout DX12GetDirectDrawPassLayout(ID3D12PipelineState *pipeli
 {
 	if (!pipeline)
 		return {};
+	if (!DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::LegacyPassLayoutCache))
+		return ReadPassLayout(pipeline, true);
+
+	// Diagnostic control for paired measurements of the former eviction policy.
 	static thread_local std::array<CachedPassLayout, 16> cache;
 	static thread_local size_t cursor = 0;
 	const UINT64 retirement = DX12PipelineRetirementVersion();
@@ -999,7 +1042,7 @@ DX12DirectDrawPassLayout DX12GetDirectDrawPassLayout(ID3D12PipelineState *pipeli
 	auto &entry = cache[cursor++ % cache.size()];
 	entry.pipeline = pipeline;
 	entry.retirementVersion = retirement;
-	entry.layout = ReadPassLayout(pipeline);
+	entry.layout = ReadPassLayout(pipeline, false);
 	return entry.layout;
 }
 
