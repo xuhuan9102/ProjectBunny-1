@@ -251,7 +251,10 @@ def run_hunting_hud_only(client, target, work):
             "F10 reloads the primary configuration even with Mod loading disabled")
     require(not call("command_lists")["total"], "F10 did not load the disabled Mod")
     require(Path(call("status")["shader_fixes_path"]) == work / "Other Fixes", "F10 updates the diagnostics-only directory")
-    call("hotkey", action="analyse_frame", expect_error="requires descriptor tracking")
+    call("capture", metadata_only=True)
+    frame = until(lambda: call("capture_status"), lambda value: value["state"] == "ready")
+    require(frame["summary"]["bindingTrace"] == 1 and not call("frame_uploads")["items"], frame)
+    require(not call("stage_gates")["logical_view_reads"], "frame metadata kept descriptor tracking off")
     call("hotkey", action="monitor_performance")
     require(call("timing_background")["hud"] and not call("status")["hunting"],
             "the HUD works with Hunting off")
@@ -266,7 +269,9 @@ def run_hunting_hud_only(client, target, work):
             "Hunting works with the HUD off")
     # A hunting action must still see the actual native vertex-buffer binds.
     call("hotkey", action="next_vertexbuffer")
-    hunted = until(lambda: call("hunting"), lambda value: value["enabled"] and "VB:1/" in value["text"])
+    until(lambda: call("hunting"), lambda value: value["enabled"] and "VB:1/" in value["text"])
+    call("hotkey", action="next_vertexrange")
+    hunted = until(lambda: call("hunting"), lambda value: "Range 1/" in value["text"] and "Slot 0" in value["text"])
 
     trace = call("submit_wake_trace", thread="WakeProbeSemaphore", duration_ms=650,
                  cpu_stages=True, descriptor_details=True)

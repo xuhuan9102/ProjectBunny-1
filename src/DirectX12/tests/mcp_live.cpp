@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -14,6 +15,14 @@ using Microsoft::WRL::ComPtr;
 
 namespace
 {
+struct MeshFixtureVertex
+{
+	float position[3];
+	float uv[2];
+	BYTE joints[4];
+	BYTE weights[4];
+};
+
 void Require(HRESULT result, const char *operation)
 {
 	if (FAILED(result)) {
@@ -240,6 +249,7 @@ int main()
 {
 	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 	const bool analysisOptions = Requested(L"analysis-options-bindings");
+	const bool meshFixture = Requested(L"frame-analysis-mesh-fixture");
 	const bool nativePassthrough = Requested(L"native-passthrough-test");
 	const bool huntingHudOnly = Requested(L"hunting-hud-only-test");
 	auto library = LoadLibraryW(L".\\d3d12.dll");
@@ -452,8 +462,16 @@ int main()
 	Require(indirectBuffer->Map(0, &noRead, &indirectData), "map indirect arguments");
 	std::memcpy(indirectData, noGroups, sizeof(noGroups));
 	indirectBuffer->Unmap(0, nullptr);
-	auto vs = Compile("float4 main(float4 p:POSITION):SV_Position { return p; }", "vs_5_0");
-	auto ps = Compile("float4 main():SV_Target { return float4(1,0,0,1); }", "ps_5_0");
+	auto vs = Compile(meshFixture ?
+		"void main(float3 p:POSITION,float2 uv:TEXCOORD,uint4 j:BLENDINDICES,float4 w:BLENDWEIGHT,"
+		"out float4 clip:SV_Position,out float2 uvOut:TEXCOORD) {"
+		"clip=float4(p.x,p.y+0.2*w.y*float(j.y),p.z,1);uvOut=uv;}" :
+		"float4 main(float4 p:POSITION):SV_Position { return p; }", "vs_5_0");
+	auto ps = Compile(meshFixture ?
+		"Texture2D<float4> pattern:register(t3); float4 main(float4 clip:SV_Position,float2 uv:TEXCOORD):SV_Target {"
+		"float4 pixel=pattern.Load(int3(int2(saturate(uv)*float2(15,7)),0));"
+		"return float4(pixel.rgb,pixel.a*step(0,clip.z));}" :
+		"float4 main():SV_Target { return float4(1,0,0,1); }", "ps_5_0");
 	D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc{};
 	computeDesc.pRootSignature = computeRoot.Get();
 	computeDesc.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
@@ -462,6 +480,11 @@ int main()
 	Require(device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&compute)), "compute PSO");
 	const D3D12_INPUT_ELEMENT_DESC input{"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT,
 		0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
+	const D3D12_INPUT_ELEMENT_DESC meshLayout[]{
+		{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(MeshFixtureVertex, position), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+		{"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+		{"BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT, 0, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+		{"BLENDWEIGHT", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC renderDesc{};
 	renderDesc.pRootSignature = renderRoot.Get();
 	renderDesc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
@@ -476,7 +499,8 @@ int main()
 	renderDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
 	renderDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
 	renderDesc.RasterizerState.DepthClipEnable = TRUE;
-	renderDesc.InputLayout = {&input, 1};
+	renderDesc.InputLayout = meshFixture ? D3D12_INPUT_LAYOUT_DESC{meshLayout, static_cast<UINT>(std::size(meshLayout))} :
+		D3D12_INPUT_LAYOUT_DESC{&input, 1};
 	renderDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 	renderDesc.NumRenderTargets = 1;
 	renderDesc.RTVFormats[0] = swapDesc.Format;
@@ -537,6 +561,28 @@ int main()
 
 	auto vertices = Buffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
 		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	constexpr MeshFixtureVertex meshVertices[]{
+		{{-.6f, -.3f, .5f}, {0.f, 0.f}, {0, 1}, {255, 0}},
+		{{0.f, -.3f, .5f}, {.5f, 0.f}, {0, 1}, {127, 128}},
+		{{.6f, -.22f, .5f}, {1.f, 0.f}, {0, 1}, {0, 255}},
+		{{-.6f, .3f, .5f}, {0.f, 1.f}, {0, 1}, {255, 0}},
+		{{0.f, .3f, .5f}, {.5f, 1.f}, {0, 1}, {127, 128}},
+		{{.6f, .22f, .5f}, {1.f, 1.f}, {0, 1}, {0, 255}}};
+	constexpr UINT16 meshIndices[]{0, 1, 3, 3, 1, 4, 1, 2, 4, 4, 2, 5};
+	ComPtr<ID3D12Resource> meshVertexBuffer, meshIndexBuffer;
+	if (meshFixture) {
+		const auto makeUpload = [&](const void *data, size_t size) {
+			auto buffer = Buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
+				D3D12_RESOURCE_FLAG_NONE, size);
+			void *mapped = nullptr;
+			Require(buffer->Map(0, &noRead, &mapped), "map mesh fixture buffer");
+			memcpy(mapped, data, size);
+			buffer->Unmap(0, nullptr);
+			return buffer;
+		};
+		meshVertexBuffer = makeUpload(meshVertices, sizeof(meshVertices));
+		meshIndexBuffer = makeUpload(meshIndices, sizeof(meshIndices));
+	}
 	D3D12_HEAP_PROPERTIES textureHeap{D3D12_HEAP_TYPE_DEFAULT};
 	textureHeap.CreationNodeMask = textureHeap.VisibleNodeMask = 1;
 	D3D12_RESOURCE_DESC textureDesc{};
@@ -935,7 +981,7 @@ int main()
 			list->SetGraphicsRootDescriptorTable(2, {heapStart.ptr + 2 * srvStride});
 			list->SetGraphicsRootConstantBufferView(3, constants->GetGPUVirtualAddress() + 2048);
 		}
-		const bool captureTexture = Requested(L"captured-graphics-texture");
+		const bool captureTexture = meshFixture || Requested(L"captured-graphics-texture");
 		const auto sampledState = analysisOptions ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 		if (analysisOptions && Requested(L"captured-root-buffer"))
 			list->SetGraphicsRootShaderResourceView(1, captureBuffer->GetGPUVirtualAddress() + 32);
@@ -985,7 +1031,13 @@ int main()
 		list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		const D3D12_VERTEX_BUFFER_VIEW vb{vertices->GetGPUVirtualAddress(), sizeof(triangle), 16};
 		list->IASetVertexBuffers(0, 1, &vb);
-		if (analysisOptions) {
+		if (meshFixture) {
+			const D3D12_VERTEX_BUFFER_VIEW meshVb{meshVertexBuffer->GetGPUVirtualAddress(), sizeof(meshVertices), sizeof(MeshFixtureVertex)};
+			const D3D12_INDEX_BUFFER_VIEW meshIb{meshIndexBuffer->GetGPUVirtualAddress(), sizeof(meshIndices), DXGI_FORMAT_R16_UINT};
+			list->IASetVertexBuffers(0, 1, &meshVb);
+			list->IASetIndexBuffer(&meshIb);
+			list->DrawIndexedInstanced(static_cast<UINT>(std::size(meshIndices)), 1, 0, 0, 0);
+		} else if (analysisOptions) {
 			analysisBindings.Draw(list.Get(), rtvs[index], readOnlyDepth, !readOnlyDepth && Requested(L"analysis-mixed-depth"));
 		} else {
 			list->DrawInstanced(3, 1, 0, 0);

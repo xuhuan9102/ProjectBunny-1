@@ -141,6 +141,7 @@ class Dx12Bridge(bridge.Bridge):
             "resource": string("Optional resource address from a previous capture."),
             "shader": string("Optional shader hash from the timeline."),
             "elements": integer("Match vertex/index count or group count X.", 1),
+            "stage": choice("Optional graphics shader stage for the selected register.", "any", "vs", "ps"),
         }
         self.add("live_capture", "Record a GPU copy around a matching draw or dispatch on its command list.",
                  self.live_capture, {**live_selection, "kind": choice("Buffer binding.", "ib", "vb", "cbv", "srv", "uav"),
@@ -153,6 +154,12 @@ class Dx12Bridge(bridge.Bridge):
                  ("gpu_address", "length"))
         self.add("texture_dhash", "Sample one live Texture2D SRV using the DX11 dHash shader.",
                  self.texture_dhash, {**live_selection, "mip_min": integer("Preferred minimum mip dimension.", 0, 32768)},
+                 ("call", "slot"))
+        self.add("live_texture_capture", "Read a bound texture subresource as DDS around a matching GPU call.",
+                 self.live_texture_capture, {**live_selection, "kind": choice("Texture binding.", "srv", "uav"),
+                                             "phase": choice("Capture phase.", "before", "after", "both"),
+                                             "mip_min": integer("Minimum mip dimension; zero uses the first view mip.", 0, 32768),
+                                             "array_slice": integer("Zero-based slice or cube face within the view.", 0, 2047)},
                  ("call", "slot"))
         live_id = integer("Live GPU capture ID.", 1, bridge.ANY)
         self.add("live_capture_status", "Poll a draw/dispatch capture, GPU readback or dHash result.",
@@ -171,8 +178,10 @@ class Dx12Bridge(bridge.Bridge):
         self.add("command_list_execution", "Read a submitted command list instance from a resource trace.",
                  self.command_list_execution, {"trace_id": trace_id, "submission": event, "offset": offset,
                                                "limit": limit}, ("trace_id", "submission"))
-        self.add("capture", "Arm native single-frame analysis. Use metadata_only for a timeline without GPU file copies.",
-                 self.capture, {**selector, "metadata_only": BOOL})
+        self.add("capture", "Arm native single-frame analysis. Use upload_resource for CPU uploads to one resource without descriptor tracking.",
+                 self.capture, {**selector, "metadata_only": BOOL,
+                                "require_full_bindings": BOOL,
+                                "upload_resource": string("Native destination resource address in hex, from a binding or resource trace.")})
         self.add("capture_status", "Read the latest frame capture state and identify matching bindings.",
                  self.capture_status, {**selector, "offset": offset, "limit": limit})
         self.add("capture_cancel", "Cancel active native frame capture.", lambda p: p.request("CAPTURE_CANCEL"))
@@ -180,6 +189,9 @@ class Dx12Bridge(bridge.Bridge):
                  self.calls, {"command_list": name, "offset": offset, "limit": limit})
         self.add("bindings", "Select rendered IB/VB/SRV/UAV/CBV and other bindings by call, hash or resource.",
                  self.bindings, {**selector, "offset": offset, "limit": limit})
+        self.add("frame_uploads", "List F8 upload and producer snapshots by resource, call, or Hunting hash.",
+                 self.frame_uploads, {"resource": selector["resource"], "call_index": selector["call_index"],
+                                      "hash": selector["hash"], "offset": offset, "limit": limit})
         self.add("capture_bytes", "Read a chunk of a captured resource file, including DDS and buffer bytes.",
                  self.frame_analysis_read, {"name": name, "offset": offset, "length": length}, ("name",))
         self.add("capture_save", "Copy a captured resource to a new file in the bridge output directory.",
@@ -291,9 +303,14 @@ class Dx12Bridge(bridge.Bridge):
     @staticmethod
     def live_capture(pipe, call, kind, slot=0, space=0, ordinal=1, frames=30, phase="both", offset=0,
                      length=0, command_list="0", resource="0", shader="0", elements=0, indexed_range=False,
-                     mip_min=256):
+                     mip_min=256, stage="any", array_slice=0):
+        options = [stage, array_slice] if stage != "any" or array_slice else []
         return pipe.request("LIVE_ARM", call, kind, slot, space, ordinal, frames, phase, offset, length,
-                            command_list, resource, shader, elements, int(indexed_range), mip_min)
+                            command_list, resource, shader, elements, int(indexed_range), mip_min, *options)
+
+    def live_texture_capture(self, pipe, kind="srv", phase="before", mip_min=0, array_slice=0, **selector):
+        return self.live_capture(pipe, kind=kind + "_texture", phase=phase, mip_min=mip_min,
+                                 array_slice=array_slice, **selector)
 
     def texture_dhash(self, pipe, **selector):
         return self.live_capture(pipe, kind="texture", phase="before", **selector)
@@ -317,7 +334,7 @@ class Dx12Bridge(bridge.Bridge):
                     value = row.get(stage)
                     if value and value != "-":
                         usage[(stage, value)] += 1
-            elif row.get("func") in ("BindIA", "BindResource"):
+            elif row.get("func") in ("BindIA", "BindResource", "RootConstants"):
                 index = row.get("call_index")
                 if index is not None:
                     bindings[index].append(row)
@@ -328,7 +345,7 @@ class Dx12Bridge(bridge.Bridge):
             item["binding_count"] = len(resources)
             item["bindings"] = [{key: row[key] for key in
                 ("kind", "role", "slot", "space", "reg", "bind", "resource", "offset", "bytes",
-                 "file", "hash", "producer_call_index") if key in row} for row in resources[:32]]
+                 "file", "hash", "producer_call_index", "root", "words") if key in row} for row in resources[:32]]
         result["shader_call_associations"] = [
             {"stage": stage, "hash": shader, "calls": count}
             for (stage, shader), count in sorted(usage.items(), key=lambda item: (-item[1], item[0]))[:64]]
@@ -364,11 +381,60 @@ class Dx12Bridge(bridge.Bridge):
                 return {"submit": marker, **page(items, offset, limit)}
             cursor = batch["next_offset"]
 
-    def capture(self, pipe, metadata_only=False, **selector):
-        result = pipe.request("FRAME_METADATA") if metadata_only else self.hotkey(pipe, "analyse_frame")
+    def capture(self, pipe, metadata_only=False, upload_resource=None, require_full_bindings=False, **selector):
+        if require_full_bindings and (metadata_only or upload_resource is not None):
+            raise ValueError("Full bindings require an unrestricted frame file capture.")
+        if upload_resource is not None:
+            if metadata_only or not (0 < int(upload_resource, 16) <= 0xffffffffffffffff):
+                raise ValueError("Select a nonzero destination resource address for upload capture.")
+            result = pipe.request("FRAME_UPLOAD", f"{int(upload_resource, 16):x}")
+        elif require_full_bindings:
+            result = pipe.request("FRAME_COMPLETE")
+        else:
+            result = pipe.request("FRAME_METADATA") if metadata_only else self.hotkey(pipe, "analyse_frame")
         capture_id = Path(result["frame_analysis_path"]).name
         pipe.capture_selector = (capture_id, selector)
         return {"capture_id": capture_id, "state": "pending", "selector": selector}
+
+    @staticmethod
+    def hunt_identity_calls(rows, key):
+        return {row.get("call_index") for row in rows if row.get("func") == "DrawHuntIdentity" and key in {
+            resource_key(row.get("draw_hash")), resource_key(row.get("browse_ib_hash"))}}
+
+    @staticmethod
+    def binding_hash_matches(row, key):
+        return key in {resource_key(row.get(field)) for field in
+                       ("hash", "hunt_hash", "file_hash", "content_hash", "descriptor_hash")}
+
+    def frame_uploads(self, pipe, resource=None, call_index=None, hash=None, offset=0, limit=32):
+        rows = list(read_manifest(self.frame_root(pipe)))
+        bindings = defaultdict(list)
+        hash_key = resource_key(hash) if hash else ""
+        related_calls = self.hunt_identity_calls(rows, hash_key) if hash_key else set()
+        if call_index is not None or hash_key:
+            for row in rows:
+                if row.get("func") not in ("BindIA", "BindResource"):
+                    continue
+                index = row.get("call_index")
+                if call_index is not None and index != call_index:
+                    continue
+                if hash_key and index not in related_calls and not self.binding_hash_matches(row, hash_key):
+                    continue
+                key = resource_key(row.get("resource"))
+                if key:
+                    bindings[key].append(row)
+        uploads = []
+        for row in rows:
+            if row.get("type") != "upload":
+                continue
+            key = resource_key(row["resource"])
+            if resource is not None and key != resource_key(resource):
+                continue
+            if (call_index is not None or hash_key) and not any(row["width"] or range_overlap(
+                    bind.get("offset", 0), bind.get("bytes", 0), row) for bind in bindings.get(key, ())):
+                continue
+            uploads.append(row)
+        return page(uploads, offset, limit)
 
     def capture_status(self, pipe, offset=0, limit=32, **selector):
         status = self.status(pipe)
@@ -402,12 +468,14 @@ class Dx12Bridge(bridge.Bridge):
     @staticmethod
     def find_bindings(root, offset, limit, selector):
         rows = list(read_manifest(root))
+        hash_key = resource_key(selector["hash"]) if "hash" in selector else ""
+        related_calls = Dx12Bridge.hunt_identity_calls(rows, hash_key) if hash_key else set()
         call_ids = {row["call_index"] for row in rows if row.get("type") in ("call.draw", "call.dispatch")
                     and ("draw" not in selector or row.get("draw_id") == selector["draw"])
                     and ("dispatch" not in selector or row.get("dispatch_id") == selector["dispatch"])}
         items = []
         for row in rows:
-            if row.get("func") not in ("BindIA", "BindResource"):
+            if row.get("func") not in ("BindIA", "BindResource", "RootConstants"):
                 continue
             call = row.get("call_index")
             if ("draw" in selector or "dispatch" in selector) and call not in call_ids:
@@ -416,12 +484,11 @@ class Dx12Bridge(bridge.Bridge):
                 continue
             if "kind" in selector and selector["kind"].casefold() != (row.get("role") or row.get("kind", "")).casefold():
                 continue
-            if "slot" in selector and row.get("slot", row.get("reg")) != selector["slot"]:
+            if "slot" in selector and row.get("slot", row.get("reg", row.get("root"))) != selector["slot"]:
                 continue
             if "resource" in selector and resource_key(row.get("resource")) != resource_key(selector["resource"]):
                 continue
-            if "hash" in selector and resource_key(selector["hash"]) not in {
-                    resource_key(row.get(key)) for key in ("hash", "hunt_hash", "file_hash", "content_hash", "descriptor_hash")}:
+            if hash_key and call not in related_calls and not Dx12Bridge.binding_hash_matches(row, hash_key):
                 continue
             if row.get("file"):
                 name = row["file"]

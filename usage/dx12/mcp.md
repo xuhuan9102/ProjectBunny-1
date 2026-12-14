@@ -53,6 +53,7 @@ hunting = 2
 | 描述符堆注册和逻辑记录总开关 | `descriptor_heap`、`descriptor_logical` |
 | 各类型逻辑写入 | `descriptor_cbv`、`descriptor_srv`、`descriptor_uav`、`descriptor_rtv`、`descriptor_dsv`、`descriptor_sampler`、`descriptor_feedback` |
 | 逻辑拷贝和版本快速比较 | `descriptor_copy_ranges`、`descriptor_copy_simple`、`descriptor_version_probe` |
+| 直绑配置的 F8 和 MCP 槽位记录 | `capture_descriptor_inventory` |
 | F8 和 MCP 抓帧使用的描述符历史 | `descriptor_history` |
 | 原生骨骼缓冲视图 | `descriptor_native_palette_views` |
 | 普通贴图拷贝主动计算内容哈希 | `texture_hash_eager` |
@@ -82,6 +83,8 @@ Mod 键可以用 `tap`、`press` 和 `release`。对 Hold 键使用一对 press/
 
 `dx12_capture` 使用原生 F8 抓取整帧。结束后可按 `call_index`、draw/dispatch ID、hash、资源类型和槽位筛选。绑定里的 `artifact` 是可交给读取工具的相对路径，`file` 保留原始 manifest 文件名。提取 draw 对应的字节范围时，以 manifest 中的 file/view/draw 字段为准。原生 F8 会报告未导出或失败的绑定。`dx12_custom_buffer` 读取已有内容缓存，只有 F8 负责这条工作流里的 GPU readback。`dx12_capture_cancel` 可取消正在等帧的抓取，GPU 导出阶段会按原生 F8 流程完成。
 
+`dx12_stage_gates` 的 `full_frame_bindings` 显示当前进程是否具备整帧表绑定采集条件。启用 `capture_descriptor_inventory` 和 `descriptor_history` 后，直绑配置可以设置 `require_full_bindings: true`。该开关检查绑定记录的覆盖能力，具体读回结果以采集清单为准。
+
 ## 定点 GPU 采集
 
 `dx12_live_capture` 在下一次匹配的应用 draw、draw_indexed 或 dispatch 周围录制 GPU 复制。可以选择 IB、VB、CBV、SRV 或 UAV，指定槽位/寄存器、space、字节范围，以及 before、after 或 both。也可以用着色器 hash、命令列表地址、元素数量和匹配序号缩小范围。对于 DrawIndexed 的 IB，`indexed_range: true` 先缩到本次 draw 消耗的索引范围。
@@ -90,13 +93,17 @@ Mod 键可以用 `tap`、`press` 和 `release`。对 Hold 键使用一对 press/
 
 `dx12_texture_dhash` 按匹配调用的 SRV 寄存器和 space 采集 Texture2D 输入的一个 mip。复制后的纹理交给隔离的 WARP 设备执行 DX11 的 dHash 着色器。支持规格化采样和 sRGB 视图，结果为 64 位十六进制。`mip_min` 默认 256，设为 0 时取视图的首个 mip。
 
+`dx12_live_texture_capture` 按 SRV 或 UAV 槽读取一个纹理子资源，结果可用 `dx12_live_capture_bytes` 分页下载为 DDS。`array_slice` 从当前视图的首个切片或立方体面起算，`mip_min = 0` 选择视图的首个 mip。`stage = "ps"` 或 `"vs"` 可以区分同寄存器的图形着色器绑定。贴图槽需要从启动起记录描述符视图。按寄存器读取根 CBV、SRV 和 UAV 时仍可用普通 `dx12_live_capture`，CPU 可见的上传缓冲可以直接读，GPU 回读会跳过状态无法确认的调用。
+
 额外的绑定跟踪和复制只在请求有效时启用。每个进程同时接收一个定点任务。新任务会替换已结束的结果，请先读完字节。工具会报告资源状态未观测、列表在采集开始前已开始录制、帧数超时，以及渲染通道、受保护资源或 predication 等复制限制。实时前后快照包围应用调用，启用 Mod 时可能涵盖该调用内部的 Mod 命令。
 
 ## 提交顺序与帧时间线
 
 使用 `dx12_capture(metadata_only=true)` 可以采集帧时间线和绑定，不执行 F8 的资源文件读回。需要资源内容时再选择定点缓冲区读回或原生 F8 文件抓取。
 
-F8 和 MCP 的帧抓取需要启用 `descriptor_history`，从下一个 Present 边界开始记录一帧的描述符历史。关闭常态 CBV 记录后，抓取仍可使用连续记录的 SRV、UAV 等视图元数据。历史以捕获开始时可用的视图为起点，未记录的绑定可能显示为未知。
+直绑配置可以用 `dx12_capture(upload_resource="0x…")` 按目标资源的原生对象地址记录下一帧的上传和明确写入该资源的复制。`dx12_frame_uploads` 接受 `resource`、`call_index` 或狩猎 `hash`，列出源、目标、偏移和文件。通过 `dx12_frame_analysis_read` 读取文件。普通 F8 同样会保留 GPU 生产点的备份结果。`DrawHuntIdentity` 将抓帧时的绘制和当前狩猎哈希关联起来。
+
+完整资源绑定抓取需要启用 `descriptor_history`，从下一个 Present 边界开始记录一帧的描述符历史。`dx12_capture(require_full_bindings=true)` 会核对启动时的 CBV 和视图记录是否齐全。关闭历史的直绑配置仍可捕获绘制、当前上传、根常量和可寻址缓冲，包括 IB/VB、根 CBV、根 SRV 和根 UAV。`dx12_bindings(kind="ROOT_CONSTANTS")` 可以读出一条调用初始化过的内联常量。
 
 给使用原生 GPU 骨骼快照和贴图直绑的模组设置 `descriptor_native_palette_views = 1` 时，DX12 关闭全局槽记录和物理镜像，保留原生骨骼生产者需要的缓冲 SRV、UAV 槽信息。该模式在启动时确定。通过 F10 关闭 `descriptor_heap` 后，需重启游戏才能恢复原生视图跟踪。任意描述符槽匹配和完整 F8 使用常规模式。
 
