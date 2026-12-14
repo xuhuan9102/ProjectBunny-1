@@ -122,7 +122,7 @@ static bool RetainTaskSource(DumpTask *task)
 static bool FillDescriptorDumpTask(
 	ID3D12Device *device, const DX12FrameResourceBinding &binding, DumpTask *task)
 {
-	if (!device || !task || !DX12ResourceDumpPolicy::ShouldDumpBinding(binding))
+	if (!task || (!device && !binding.rootDescriptor) || !DX12ResourceDumpPolicy::ShouldDumpBinding(binding))
 		return false;
 
 	task->sourceKind = DumpTaskSource::Descriptor;
@@ -133,6 +133,12 @@ static bool FillDescriptorDumpTask(
 			!resource.resource || !resource.hasResourceDesc) {
 			task->skipNote = "unresolved_root_cbv";
 			return false;
+		}
+		if (!resource.resourceGeneration || !resource.hasResourceHeapType) {
+			DX12BufferResourceSummary tracked;
+			if (DX12ResolveTrackedBufferResourceByGpuVa(binding.gpuVirtualAddress, 1, &tracked) &&
+				tracked.resource == resource.resource)
+				resource = tracked;
 		}
 		task->source = resource.resource;
 		task->desc = resource.resourceDesc;
@@ -148,7 +154,11 @@ static bool FillDescriptorDumpTask(
 		task->binding.descriptor.resourceOffset = resource.resourceOffset;
 		const UINT64 availableBytes = task->desc.Width > resource.resourceOffset ?
 			task->desc.Width - resource.resourceOffset : 0;
-		task->binding.descriptor.viewSize = availableBytes;
+		// A root CBV supplies a VA, not SizeInBytes. Keep the readable window
+		// within the allocation and the architectural constant buffer limit.
+		constexpr UINT64 maxConstantBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16ull;
+		task->binding.descriptor.viewSize = binding.rangeType == D3D12_ROOT_PARAMETER_TYPE_CBV ?
+			(std::min)(availableBytes, maxConstantBytes) : availableBytes;
 		task->binding.descriptor.currentState = resource.currentState;
 		task->binding.descriptor.hasCurrentState = resource.hasCurrentState;
 	} else {

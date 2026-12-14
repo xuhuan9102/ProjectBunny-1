@@ -572,6 +572,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			HRESULT hr = DX12WrapperRuntimeUtils::ResetCommandList(
 				mCommandList, &mRuntimeState, pAllocator, pInitialState, nullptr);
 			if (SUCCEEDED(hr)) {
+				if (DX12FrameAnalysisState::CapturesCpuFrame())
+					DX12FrameAnalysisState::ResetCpuRecording(mCommandList);
 				mGpuTimeline.reset();
 				mRuntimeState.scissorRectCount = 0;
 				mMcpRecording.Reset();
@@ -604,6 +606,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			if (VertexCountPerInstance && InstanceCount)
 				MarkRenderedGraphicsWork();
+			if (DX12FrameAnalysisState::CapturesCpuFrame())
+				RecordCpuFrameCall({VertexCountPerInstance, InstanceCount, StartVertexLocation, 0, StartInstanceLocation}, {}, false, false);
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Draw, VertexCountPerInstance, InstanceCount);
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Draw);
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
@@ -654,6 +658,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 	{
 			if (IndexCountPerInstance && InstanceCount)
 				MarkRenderedGraphicsWork();
+		if (DX12FrameAnalysisState::CapturesCpuFrame())
+			RecordCpuFrameCall({IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation}, {}, true, false);
 		const auto gpu = MarkGpu(DX12GpuTimeline::Kind::DrawIndexed, IndexCountPerInstance, InstanceCount, StartIndexLocation);
 		DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Draw);
 		if (DX12Mcp::Tracing.load(std::memory_order_relaxed)) {
@@ -706,6 +712,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 
 	void STDMETHODCALLTYPE Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override
 	{
+		if (DX12FrameAnalysisState::CapturesCpuFrame())
+			RecordCpuFrameCall({}, {ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ}, false, true);
 		const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Dispatch, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 		DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::Dispatch);
 		if (DX12Mcp::Tracing.load(std::memory_order_relaxed))
@@ -719,6 +727,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		if (!(dispatchFlags & DX12HotPathState::MASK_DISPATCH_WORK) && mOrigDispatch) {
 			DX12_PROF_API_SCOPE(Dispatch);
 			mOrigDispatch(mCommandList, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+			if (DX12FrameAnalysisState::CapturesUploads() && CanReadback() && !DX12InternalReplayState::IsActive())
+				mMcpRecording.RecordDispatchOutputs(mCommandList, mRuntimeState);
 			return;
 		}
 		DX12WrapperRuntimeUtils::Dispatch(
@@ -729,6 +739,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			ThreadGroupCountZ,
 			mOrigDispatch,
 			dispatchFlags);
+		if (DX12FrameAnalysisState::CapturesUploads() && CanReadback() && !DX12InternalReplayState::IsActive())
+			mMcpRecording.RecordDispatchOutputs(mCommandList, mRuntimeState);
 	}
 
 		void STDMETHODCALLTYPE CopyBufferRegion(
@@ -756,6 +768,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				srcResource,
 				SrcOffset,
 				NumBytes);
+			if (DX12FrameAnalysisState::CapturesUploads() && !DX12InternalReplayState::IsActive())
+				DX12CaptureBufferUpload(mCommandList, dstResource, DstOffset, srcResource, SrcOffset, NumBytes, _ReturnAddress(), CanReadback());
 			if (DX12HotPathState::NeedsIaBufferContentTracking(flags)) {
 				DX12ReadbackRecordBuffer(mCommandList, dstResource, DstOffset,
 					CanReadback() ? srcResource : nullptr, SrcOffset, NumBytes);
@@ -793,6 +807,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					srcFootprint ? UINT_MAX : activeSrc->SubresourceIndex);
 			}
 			mCommandList->CopyTextureRegion(activeDst, DstX, DstY, DstZ, activeSrc, pSrcBox);
+			if (DX12FrameAnalysisState::CapturesUploads() && activeDst && activeSrc && !DX12InternalReplayState::IsActive())
+				DX12CaptureTextureUpload(mCommandList, *activeDst, DstX, DstY, DstZ, *activeSrc, pSrcBox, _ReturnAddress(), CanReadback());
 			if (DX12HotPathState::NeedsTextureHashTracking(copyFlags) && activeSrc && activeDst &&
 				activeDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
 				activeDst->SubresourceIndex == 0 && activeDst->pResource) {
@@ -821,6 +837,22 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					0, 0, desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? desc.Width : 0);
 			}
 			mCommandList->CopyResource(dst, src);
+			if (DX12FrameAnalysisState::CapturesUploads() && dst && src && !DX12InternalReplayState::IsActive()) {
+				const auto desc = dst->GetDesc();
+				if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+					DX12CaptureBufferUpload(mCommandList, dst, 0, src, 0, desc.Width, _ReturnAddress(), CanReadback());
+				} else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && CanReadback()) {
+					D3D12_TEXTURE_COPY_LOCATION destination{}, source{};
+					destination.pResource = dst;
+					source.pResource = src;
+					destination.Type = source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+					const UINT subresources = UINT{desc.MipLevels} * desc.DepthOrArraySize;
+					for (UINT subresource = 0; subresource < subresources; ++subresource) {
+						destination.SubresourceIndex = source.SubresourceIndex = subresource;
+						DX12CaptureTextureUpload(mCommandList, destination, 0, 0, 0, source, nullptr, _ReturnAddress(), true);
+					}
+				}
+			}
 			const bool buffers = DX12HotPathState::NeedsIaBufferContentTracking(flags);
 			const bool textures = DX12HotPathState::NeedsTextureHashTracking(flags);
 			if (dst && src && (buffers || textures)) {
@@ -870,6 +902,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			DX12_PROF_STAGE_BEGIN(IaSetTopology);
 			DX12_PROF_API_SCOPE(IASetPrimitiveTopology);
 			if (DX12HotPathState::skipAll) {
+				if (DX12FrameAnalysisState::CapturesCpuFrame())
+					mRuntimeState.ia.primitiveTopology = PrimitiveTopology;
 				if (mOrigIASetPrimitiveTopology)
 					mOrigIASetPrimitiveTopology(mCommandList, PrimitiveTopology);
 				else
@@ -952,7 +986,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Barrier, NumBarriers);
 			const bool tracing = DX12Mcp::Tracing.load(std::memory_order_relaxed);
-			if ((tracing || DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) && pBarriers) {
+			if ((tracing || DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed) || DX12FrameAnalysisState::CapturesUploads()) && pBarriers) {
 				for (UINT i = 0; i < NumBarriers; ++i) {
 					auto barrier = pBarriers[i];
 					if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
@@ -1187,7 +1221,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::RootValues);
 		DX12_PROF_STAGE_BEGIN(SetComputeCBV);
-			if (!DX12WrapperRuntimeUtils::ShouldSkipComputeBinding()) {
+			if (!DX12WrapperRuntimeUtils::ShouldSkipComputeBinding() || DX12FrameAnalysisState::CapturesCpuFrame()) {
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_CBV,
@@ -1206,7 +1240,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::RootValues);
 		DX12_PROF_STAGE_BEGIN(SetGraphicsCBV);
-			if (!DX12WrapperRuntimeUtils::ShouldSkipGraphicsBinding()) {
+			if (!DX12WrapperRuntimeUtils::ShouldSkipGraphicsBinding() || DX12FrameAnalysisState::CapturesCpuFrame()) {
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_CBV,
@@ -1224,7 +1258,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		void STDMETHODCALLTYPE SetComputeRootShaderResourceView(UINT RootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) override
 		{
 		DX12_PROF_STAGE_BEGIN(SetComputeSRV);
-			if (!DX12WrapperRuntimeUtils::ShouldSkipComputeBinding()) {
+			if (!DX12WrapperRuntimeUtils::ShouldSkipComputeBinding() || DX12FrameAnalysisState::CapturesCpuFrame()) {
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -1242,7 +1276,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		void STDMETHODCALLTYPE SetGraphicsRootShaderResourceView(UINT RootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) override
 		{
 		DX12_PROF_STAGE_BEGIN(SetGraphicsSRV);
-			if (!DX12WrapperRuntimeUtils::ShouldSkipGraphicsBinding()) {
+			if (!DX12WrapperRuntimeUtils::ShouldSkipGraphicsBinding() || DX12FrameAnalysisState::CapturesCpuFrame()) {
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -1260,7 +1294,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		void STDMETHODCALLTYPE SetComputeRootUnorderedAccessView(UINT RootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) override
 		{
 		DX12_PROF_STAGE_BEGIN(SetComputeUAV);
-			if (!DX12WrapperRuntimeUtils::ShouldSkipComputeBinding()) {
+			if (!DX12WrapperRuntimeUtils::ShouldSkipComputeBinding() || DX12FrameAnalysisState::CapturesCpuFrame()) {
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_UAV,
@@ -1278,7 +1312,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		void STDMETHODCALLTYPE SetGraphicsRootUnorderedAccessView(UINT RootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) override
 		{
 		DX12_PROF_STAGE_BEGIN(SetGraphicsUAV);
-			if (!DX12WrapperRuntimeUtils::ShouldSkipGraphicsBinding()) {
+			if (!DX12WrapperRuntimeUtils::ShouldSkipGraphicsBinding() || DX12FrameAnalysisState::CapturesCpuFrame()) {
 				DX12CommandListComputeBindingFlow::CaptureRootDescriptor(
 					mCommandList, &mRuntimeState,
 					RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_UAV,
@@ -1298,6 +1332,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::InputAssembly);
 			if (DX12HotPathState::skipAll && mOrigIASetIndexBuffer) {
 				DX12_PROF_API_SCOPE(IASetIndexBuffer);
+				if (DX12FrameAnalysisState::CapturesCpuFrame())
+					DX12CommandListRuntime::RememberIndexBuffer(&mRuntimeState, pView);
 				mOrigIASetIndexBuffer(mCommandList, pView);
 				return;
 			}
@@ -1312,6 +1348,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::InputAssembly);
 			if (DX12HotPathState::skipAll && mOrigIASetVertexBuffers) {
 				DX12_PROF_API_SCOPE(IASetVertexBuffers);
+				if (DX12FrameAnalysisState::CapturesCpuFrame())
+					DX12CommandListRuntime::RememberVertexBuffers(&mRuntimeState, StartSlot, NumViews, pViews);
 				mOrigIASetVertexBuffers(mCommandList, StartSlot, NumViews, pViews);
 				return;
 			}
@@ -1346,7 +1384,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::OutputMerger);
 			if (!DX12InternalReplayState::IsActive()) {
 				const UINT64 generation = gDX12CallerOutputGeneration.load(std::memory_order_acquire);
-				const bool capture = DX12FrameAnalysisState::CapturesDraws();
+				const bool capture = DX12FrameAnalysisState::CapturesDraws() && !DX12FrameAnalysisState::IsCpuOnly();
 				if (generation || capture || mRuntimeState.callerOutputs.Metadata()) {
 					mRuntimeState.callerOutputs.Remember(mRuntimeState.device, NumRenderTargetDescriptors,
 						pRenderTargetDescriptors, RTsSingleHandleToDescriptorRange != FALSE,
@@ -1636,7 +1674,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				mPassSuspends = (Flags & D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS) != 0;
 				mRuntimeState.independentComputeAllowed = false;
 				mRuntimeState.callerOutputs.Invalidate();
-				if (DX12FrameAnalysisState::CapturesDraws() && NumRenderTargets <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT &&
+				if (DX12FrameAnalysisState::CapturesDraws() && !DX12FrameAnalysisState::IsCpuOnly() &&
+					NumRenderTargets <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT &&
 					(!NumRenderTargets || pRenderTargets)) {
 					std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> colors{};
 					for (UINT i = 0; i < NumRenderTargets; ++i)
@@ -1908,6 +1947,48 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		DX12Mcp::ReadbackRecording mMcpRecording;
 		DX12SubmittedTextureLayouts::Recording mTextureLayouts;
 		DX12GpuTimeline::RecordingPtr mGpuTimeline;
+		void RecordCpuFrameCall(const D3D12_DRAW_INDEXED_ARGUMENTS &draw, const D3D12_DISPATCH_ARGUMENTS &dispatch,
+			bool indexed, bool compute)
+		{
+			const UINT64 session = DX12FrameAnalysisState::CapturingSessionFast();
+			if (!session || DX12InternalReplayState::IsActive())
+				return;
+			try {
+				DX12CpuFrameCall call;
+				call.list = mCommandList;
+				call.pipeline = mRuntimeState.pipelineState ? mRuntimeState.pipelineState : mRuntimeState.boundGamePipeline;
+				call.rootSignature = compute ? mRuntimeState.computeRootSignature : mRuntimeState.graphicsRootSignature;
+				call.resourceIdentityLimit = gResourceIdentityGeneration.load(std::memory_order_relaxed);
+				if (call.pipeline)
+					DX12GetPipelineStateShaderInfo(call.pipeline, &call.shaderInfo);
+				call.draw = draw;
+				call.dispatch = dispatch;
+				call.indexed = indexed;
+				call.compute = compute;
+				if (!compute) {
+					const auto &ia = mRuntimeState.ia;
+					call.topology = ia.primitiveTopology;
+					if (indexed && ia.hasIndexBuffer) {
+						call.ib = ia.indexBuffer;
+						const auto identity = DX12HuntCaptureIbIdentity(call.ib, draw);
+						call.huntDrawHash = identity.drawHash;
+						call.browseIbHash = identity.browseIbHash;
+					}
+					for (UINT slot = 0; slot < call.vb.size(); ++slot)
+						if (ia.hasVertexBuffer[slot])
+							call.vb[slot] = ia.vertexBuffers[slot];
+				}
+				const auto &roots = compute ? mRuntimeState.computeRootDescriptors : mRuntimeState.graphicsRootDescriptors;
+				for (const auto &root : roots)
+					if (root.valid && root.address)
+						call.roots.push_back({root.address, root.rootParameterIndex, root.type});
+				const auto &constants = compute ? mRuntimeState.computeRootConstants : mRuntimeState.graphicsRootConstants;
+				for (const auto &root : constants)
+					if (root.valid && root.maxSet)
+						call.inlineConstants.push_back(root);
+				DX12FrameAnalysisState::RecordCpuCall(session, std::move(call));
+			} catch (const std::bad_alloc &) {}
+		}
 		void MarkRenderedGraphicsWork()
 		{
 			if (!mRuntimeState.recordedGraphicsWork &&

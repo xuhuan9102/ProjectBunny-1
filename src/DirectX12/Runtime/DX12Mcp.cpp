@@ -111,6 +111,7 @@ std::string Status()
 		",\"rendered_recording_clock\":" + (DX12RuntimeState::UsesRenderedRecordingClock() ? "true" : "false") +
 		",\"hunting\":" + (DX12HuntIsEnabled() ? "true" : "false") +
 		",\"frame_analysis_active\":" + (DX12FrameAnalysis::IsActive() ? "true" : "false") +
+		",\"frame_analysis_cpu_export\":" + (DX12FrameAnalysisState::IsExportingCpuFrame() ? "true" : "false") +
 		",\"frame_analysis_path\":" + Quote(frameDir) +
 		",\"shader_fixes_path\":" + Quote(DX12GetShaderFixesDirectory()) +
 		",\"shader_dump_busy\":" + (DX12ShaderDumpIsBusy() ? "true" : "false") +
@@ -127,6 +128,8 @@ std::string StageGates()
 	result += CompleteLogicalViews() ? "true" : "false";
 	result += ",\"physical_mirror_reads\":";
 	result += CompleteMirror() ? "true" : "false";
+	result += ",\"full_frame_bindings\":";
+	result += (CanCaptureAllDescriptors() && Enabled(Gate::DescriptorHistory)) ? "true" : "false";
 	result += ",\"items\":[";
 	for (const auto &spec : Specs) {
 		if (spec.id != Specs.front().id)
@@ -156,9 +159,6 @@ std::string Key(std::string_view key, std::string_view phase, unsigned trigger, 
 	if (bits == DX12UiActionBits::WipeUserConfig &&
 		!DX12StageGates::Enabled(DX12StageGates::Gate::ModConstants))
 		return Error("Mod settings execution is disabled by the active DX12 gates.");
-	if (bits == DX12UiActionBits::FrameAnalysis &&
-		!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory))
-		return Error("Frame analysis requires descriptor tracking with continuous SRV/UAV views and descriptor history enabled.");
 	auto &hotkeys = DX12HuntingHotkeys::Instance();
 	const auto scope = hotkeys.RemoteScope();
 	if (bits != DX12UiActionBits::InputToggled &&
@@ -229,13 +229,16 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 			"{\"builtins\":" + DX12HuntingHotkeys::Instance().Describe() + ",\"mod\":" + ModHotkeys(0) + "}";
 	if (command == "KEY" && fields.size() == 5 && unsignedArg(3, argument) && unsignedArg(4, flag) && flag <= 1)
 		return Key(fields[1], fields[2], argument, flag != 0, swapChain);
+	if (command == "FRAME_COMPLETE" && fields.size() == 1) {
+		if (!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory) || !DX12StageGates::CanCaptureAllDescriptors())
+			return Error("Full F8 bindings require descriptor_history and capture_descriptor_inventory or complete logical tracking from device startup.");
+		return Key("analyse_frame", "tap", 0, false, swapChain);
+	}
 	if (command == "FRAME_METADATA" && fields.size() == 1) {
-		if (!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory))
-			return Error("Frame analysis requires descriptor tracking with continuous SRV/UAV views and descriptor history enabled.");
 		const auto scope = DX12HuntingHotkeys::Instance().RemoteScope();
 		if (migoto::InputBindingSuppressed(scope, migoto::InputDisableScope::ALL))
 			return Error("The current input settings block frame analysis.");
-		if (!DX12UiActions::RunFrameAnalysisRequest())
+		if (!DX12UiActions::RunFrameAnalysisRequest(true))
 			return Error("Frame analysis could not be armed. Check Hunting and the output directory.");
 		wchar_t directory[MAX_PATH]{};
 		DX12FrameAnalysis::GetPath(directory, ARRAYSIZE(directory));
@@ -247,9 +250,20 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		DX12CommandListRuntime::BumpTrackingGeneration();
 		return Status();
 	}
+	if (command == "FRAME_UPLOAD" && fields.size() == 2 && Number(fields[1], id, 16) && id) {
+		const auto scope = DX12HuntingHotkeys::Instance().RemoteScope();
+		if (migoto::InputBindingSuppressed(scope, migoto::InputDisableScope::ALL))
+			return Error("The current input settings block frame analysis.");
+		if (!DX12UiActions::RunFrameAnalysisRequest(false, reinterpret_cast<const void *>(static_cast<UINT_PTR>(id))))
+			return Error("Upload capture could not be armed. Check the current capture and output directory.");
+		DX12CommandListRuntime::BumpTrackingGeneration();
+		return Status();
+	}
 	if (command == "CAPTURE_CANCEL" && fields.size() == 1) {
 		if (!DX12FrameAnalysis::IsActive())
 			return Error("No active frame capture.");
+		if (DX12FrameAnalysisState::IsExportingCpuFrame())
+			return Error("The captured frame is already being exported.");
 		DX12FrameAnalysis::LogJsonFunc("McpCaptureCancelled", nullptr);
 		DX12FrameAnalysis::End();
 		DX12CaptureLedger::EndCapture();
@@ -281,10 +295,10 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		return ModResources(offset);
 	if (command == "CUSTOM_BUFFER" && fields.size() == 4 && Number(fields[2], id) && unsignedArg(3, offset))
 		return CustomBuffer(Wide(fields[1]), id, offset);
-	if (command == "LIVE_ARM" && fields.size() == 16) {
+	if (command == "LIVE_ARM" && (fields.size() == 16 || fields.size() == 18)) {
 		LiveSelector selector;
 		constexpr std::string_view calls[]{"draw", "draw_indexed", "dispatch"};
-		constexpr std::string_view bindings[]{"ib", "vb", "cbv", "srv", "uav", "texture"};
+		constexpr std::string_view bindings[]{"ib", "vb", "cbv", "srv", "uav", "texture", "srv_texture", "uav_texture"};
 		const auto call = std::find(std::begin(calls), std::end(calls), fields[1]);
 		const auto binding = std::find(std::begin(bindings), std::end(bindings), fields[2]);
 		if (call == std::end(calls) || binding == std::end(bindings))
@@ -304,6 +318,17 @@ std::string Dispatch(std::string_view request, IDXGISwapChain *swapChain)
 		selector.indexedRange = flag != 0;
 		selector.commandList = reinterpret_cast<void *>(static_cast<UINT_PTR>(list));
 		selector.resource = reinterpret_cast<void *>(static_cast<UINT_PTR>(resource));
+		if (fields.size() == 18) {
+			if (fields[16] == "vs")
+				selector.visibility = D3D12_SHADER_VISIBILITY_VERTEX;
+			else if (fields[16] == "ps")
+				selector.visibility = D3D12_SHADER_VISIBILITY_PIXEL;
+			else if (fields[16] != "any")
+				return Error("Unknown shader visibility.");
+			if (!unsignedArg(17, selector.arraySlice) || (selector.call == Call::Dispatch &&
+				selector.visibility != D3D12_SHADER_VISIBILITY_ALL))
+				return Error("Invalid array slice or graphics stage for this capture.");
+		}
 		if (selector.binding == Binding::Texture && (!selector.before || selector.after))
 			return Error("Texture dHash samples the selected input before the call.");
 		auto result = LiveArm(selector);

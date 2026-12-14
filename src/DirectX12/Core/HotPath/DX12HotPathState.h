@@ -71,6 +71,7 @@ public:
 	static constexpr UINT64 FLAG_COMPUTE_SRV_PROPERTY = 1ull << 18;
 	static constexpr UINT64 FLAG_IA_PROPERTY = 1ull << 19;
 	static constexpr UINT64 FLAG_IA_BUFFER_REGION = 1ull << 20;
+	static constexpr UINT64 FLAG_CPU_FRAME_CAPTURE = 1ull << 21;
 	// Odd epochs mean that the stage has been observed continuously since its last activation.
 	inline static std::atomic<UINT64> iaPropertyEpoch{};
 	inline static std::atomic<UINT64> srvPropertyEpoch[2]{};
@@ -87,6 +88,7 @@ public:
 	public:
 		bool huntEnabled = false;
 		bool frameAnalysisActive = false;
+		bool cpuFrameCapture = false;
 		bool shaderDumpActive = false;
 		bool shaderOverrides = false;
 		bool presentReplacement = false;
@@ -107,7 +109,8 @@ public:
 		{
 			SourceState state;
 			state.huntEnabled = DX12HuntNeedsHotPath();
-			state.frameAnalysisActive = DX12FrameAnalysisState::IsActive();
+			state.frameAnalysisActive = DX12FrameAnalysisState::CapturesDraws() && !DX12FrameAnalysisState::IsCpuOnly();
+			state.cpuFrameCapture = DX12FrameAnalysisState::CapturesCpuFrame();
 			state.shaderDumpActive = DX12ShaderDumpIsBusy();
 			const UINT32 modFlags = DX12ModGetHotPathFlags();
 			state.shaderOverrides =
@@ -149,6 +152,8 @@ public:
 				flags |= FLAG_HUNT_ENABLED;
 			if (frameAnalysisActive)
 				flags |= FLAG_FRAME_ANALYSIS_ACTIVE;
+			if (cpuFrameCapture)
+				flags |= FLAG_CPU_FRAME_CAPTURE;
 			if (shaderDumpActive)
 				flags |= FLAG_SHADER_DUMP_ACTIVE;
 			if (preSkinProbe)
@@ -184,7 +189,7 @@ public:
 
 		bool NeedsHeavyTracking() const
 		{
-			return huntEnabled || shaderDumpActive;
+			return huntEnabled || frameAnalysisActive || shaderDumpActive;
 		}
 
 		bool NeedsRecordWork() const
@@ -226,7 +231,8 @@ public:
 
 	static bool NeedsResidentIaState(UINT64 flags)
 	{
-		return HasAnyFlag(flags, FLAG_HUNT_ENABLED | FLAG_IA_RESIDENT_STATE | FLAG_IA_PROPERTY | FLAG_LIVE_READBACK);
+		return HasAnyFlag(flags, FLAG_HUNT_ENABLED | FLAG_FRAME_ANALYSIS_ACTIVE | FLAG_CPU_FRAME_CAPTURE | FLAG_IA_RESIDENT_STATE |
+			FLAG_IA_PROPERTY | FLAG_LIVE_READBACK);
 	}
 
 	static bool NeedsGraphicsResidentDescriptorState(UINT64 flags)
@@ -317,10 +323,9 @@ public:
 		// queues a top-mip GPU readback for every streamed texture upload.
 		return HasAnyFlag(
 			flags,
-			FLAG_HUNT_ENABLED |
-			FLAG_FRAME_ANALYSIS_ACTIVE |
 			FLAG_SHADER_DUMP_ACTIVE |
 			FLAG_SHADER_DESCRIPTOR_TRACK) ||
+			(HasAnyFlag(flags, FLAG_FRAME_ANALYSIS_ACTIVE) && !DX12FrameAnalysisState::IsCpuOnly()) ||
 			// With logical descriptors off, fixed slots use root layout and
 			// Mod resources. No rule can consume a native texture content hash.
 			(HasAnyFlag(flags, FLAG_DRAW_SRV_SLOT_REPLACEMENT) && DX12StageGates::CompleteLogicalViews());

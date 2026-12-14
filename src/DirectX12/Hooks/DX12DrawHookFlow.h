@@ -100,7 +100,7 @@ public:
 			(DX12StageGates::CompleteLogicalViews() ||
 			 DX12RecordingVariants::Enabled(DX12RecordingVariants::Option::GenericDrawForwarding)))
 			return false;
-		if (DX12FrameAnalysisState::IsCaptureRequested())
+		if (DX12FrameAnalysisState::IsCaptureRequested() && !DX12FrameAnalysisState::IsCpuOnly())
 			return false;
 		const DX12ActiveIaState &ia = runtimeState->ia;
 		if (ia.indexBufferStaticReplaced || ia.vertexBufferStaticReplacedMask)
@@ -158,7 +158,7 @@ public:
 		const bool needsModWork = (flagsWord & DX12HotPathState::FLAG_NEEDS_MOD_WORK) != 0;
 		const bool huntEnabled = (flagsWord & DX12HotPathState::FLAG_HUNT_ENABLED) != 0;
 		const bool frameCapturePendingOrActive =
-			DX12FrameAnalysisState::CapturesDraws();
+			DX12FrameAnalysisState::CapturesDraws() && !DX12FrameAnalysisState::IsCpuOnly();
 		const DX12CompiledDrawDecision *residentDrawDecision = nullptr;
 
 		// DX11-style resident PSO rejection: when shader overrides are the only

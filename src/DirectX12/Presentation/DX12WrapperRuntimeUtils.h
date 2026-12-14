@@ -441,7 +441,13 @@ public:
 				unwrapped[i] = UnwrapCommandList(commandLists[i]);
 			activeCommandLists = unwrapped;
 		}
+		if (numCommandLists && DX12FrameAnalysisState::CapturesCpuFrame())
+			DX12FrameAnalysisState::RetainCpuSubmissionQueue(queue);
 		DX12ReadbackExecute(queue, numCommandLists, activeCommandLists, DirectQueueExecuteCommandLists);
+		if (activeCommandLists && DX12FrameAnalysisState::CapturesCpuFrame()) {
+			for (UINT i = 0; i < numCommandLists; ++i)
+				DX12FrameAnalysisState::SubmitCpuRecording(static_cast<ID3D12GraphicsCommandList *>(activeCommandLists[i]), queue);
+		}
 	}
 
 	static void STDMETHODCALLTYPE DirectDrawInstanced(
@@ -528,13 +534,15 @@ public:
 	}
 
 
-	static void RegisterSubmittedCommandListDirect(IUnknown *commandList)
+	static void RegisterSubmittedCommandListDirect(IUnknown *commandList, ID3D12CommandQueue *queue)
 	{
 		if (!commandList)
 			return;
 		const bool huntEnabled = DX12HuntIsEnabled();
 		const bool captureActive =
 			DX12CaptureLedger::CurrentCaptureSessionId() != 0;
+		if (DX12FrameAnalysisState::CapturesCpuFrame())
+			DX12FrameAnalysisState::SubmitCpuRecording(reinterpret_cast<ID3D12GraphicsCommandList *>(commandList), queue);
 		if (!huntEnabled && !captureActive)
 			return;
 
@@ -602,6 +610,7 @@ public:
 				api, swapChain, syncInterval, flags, DX12HotPathState::skipAll.load());
 
 		if (DX12HotPathState::skipAll) {
+			const UINT64 cpuFrame = DX12FrameAnalysisState::IsCpuOnly() ? DXGIHookRuntime::EndFrameAnalysisAtPresent() : 0;
 			// Nothing needs draw/state/copy hooks this frame, which is also the
 			// state before any mod is loaded. The hunting text overlay must not
 			// run here: hunting always clears skipAll, so the text still draws
@@ -645,6 +654,8 @@ public:
 			DX12_PROF_ADD_US("Present.post_original_skip", DX12_DIAG_ELAPSED_US(sliceBegin));
 			DX12DiagProf::FrameLeave(frameTiming, wrapper, swapChain, skipHr);
 			DX12ModRunPresentPhase(swapChain, presentCall, true);
+			if (SUCCEEDED(skipHr) && DX12FrameAnalysisState::IsCpuOnly())
+				DXGIHookRuntime::CompleteCaptureOrBeginNext(swapChain, cpuFrame, false);
 			return skipHr;
 		}
 

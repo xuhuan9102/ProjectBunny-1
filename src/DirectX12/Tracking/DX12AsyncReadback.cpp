@@ -296,6 +296,7 @@ void Publish(const SubmittedRecording &submitted)
 	std::lock_guard lock(submitted.recording->publishLock);
 	if (submitted.recording->execution != submitted.execution)
 		return;
+	std::vector<uint8_t> snapshot;
 	for (const Capture &capture : submitted.recording->captures) {
 		if (capture.command) {
 			PublishCommand(capture);
@@ -336,8 +337,8 @@ void Publish(const SubmittedRecording &submitted)
 				bytes, capture.footprint.Footprint.RowPitch, capture.rowBytes, capture.rows, &hash))
 				DX12CacheTextureHash(capture.target, hash, &capture.desc, "async_readback");
 		} else {
-			if (!DX12CacheBufferContentRange(capture.target, capture.targetOffset,
-				bytes, static_cast<size_t>(capture.size)))
+			if (!DX12SnapshotMappedBytes(snapshot, bytes, static_cast<size_t>(capture.size)) ||
+				!DX12CacheBufferContentRange(capture.target, capture.targetOffset, snapshot.data(), snapshot.size()))
 				DX12InvalidateBufferContentRange(capture.target, capture.targetOffset, capture.size);
 		}
 		const D3D12_RANGE noWrites = {};
@@ -556,8 +557,7 @@ void DX12ReadbackRecordTextureCopy(ID3D12GraphicsCommandList *list, ID3D12Resour
 	const auto desc = target->GetDesc();
 	if (!IsHashableTopMip(desc))
 		return;
-	constexpr UINT64 captureFlags = DX12HotPathState::FLAG_HUNT_ENABLED |
-		DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE;
+	constexpr UINT64 captureFlags = DX12HotPathState::FLAG_FRAME_ANALYSIS_ACTIVE | DX12HotPathState::FLAG_SHADER_DUMP_ACTIVE;
 	if (!DX12StageGates::Enabled(DX12StageGates::Gate::TextureHashEager) &&
 		!(DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed) & captureFlags) && !IsWanted(target)) {
 		// Invalidate in submission order even when no GPU copy is recorded.
@@ -748,7 +748,7 @@ static bool RecordReadbackCopy(ID3D12GraphicsCommandList *list, const DX12Mcp::L
 			return false;
 		capture.size = source.bytes;
 	}
-	if ((!job && capture.size > (16ull << 20)) || !Reserve(*record, capture))
+	if ((!job && !texture && capture.size > (16ull << 20)) || !Reserve(*record, capture))
 		return false;
 	capture.footprint.Offset = capture.offset;
 	if (allocator)
@@ -807,6 +807,63 @@ void DX12RecordCommandBufferReadback(ID3D12GraphicsCommandList *list, ID3D12Reso
 		SkipCommandLocked(*job, "readback_budget");
 }
 
+void DX12RecordFrameProducer(ID3D12GraphicsCommandList *list, ID3D12Resource *resource,
+	D3D12_RESOURCE_STATES state, UINT64 bytes, UINT sourceSubresource, bool textureSource,
+	DX12FrameUpload upload, const char *producerKind)
+{
+	if (!list || !resource || list->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+		return;
+	D3D12_HEAP_PROPERTIES heap{};
+	D3D12_HEAP_FLAGS heapFlags{};
+	if (FAILED(resource->GetHeapProperties(&heap, &heapFlags)) ||
+		(heapFlags & (D3D12_HEAP_FLAG_HARDWARE_PROTECTED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)))
+		return;
+	DX12Mcp::LiveSource source;
+	source.resource = resource;
+	source.state = state;
+	source.offset = upload.sourceOffset;
+	source.subresource = sourceSubresource;
+	source.bytes = bytes;
+	if (textureSource) {
+		ComPtr<ID3D12Device> device;
+		if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
+			return;
+		const auto desc = resource->GetDesc();
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+		UINT64 rowBytes = 0;
+		device->GetCopyableFootprints(&desc, sourceSubresource, 1, 0, &layout, &upload.rows, &rowBytes, &bytes);
+		if (!upload.rows || !rowBytes || rowBytes > UINT_MAX || layout.Footprint.Depth != 1)
+			return;
+		source.sampleFormat = upload.surface.Format;
+		upload.rowPitch = layout.Footprint.RowPitch;
+		upload.rowBytes = static_cast<UINT>(rowBytes);
+	}
+
+	wchar_t directory[MAX_PATH];
+	UINT64 occurrence = 0, session = 0;
+	if (!DX12FrameAnalysisState::ReserveCommandDump(directory, occurrence, session) || DX12Mcp::MetadataOnlyFrame(directory))
+		return;
+	try {
+		auto job = std::make_shared<DX12CommandBufferReadback>();
+		job->occurrence = occurrence;
+		job->generation = DX12ModGetReloadGenerationFast();
+		job->label = L"FrameProducer";
+		job->producer = std::make_shared<DX12FrameUpload>(std::move(upload));
+		job->producerKind = producerKind;
+		if (const auto *reason = DX12FrameAnalysisState::RegisterCommandReadback(session, bytes, job)) {
+			DX12FrameAnalysis::LogCommandDumpSkip(directory, occurrence, job->label, reason, session);
+			return;
+		}
+		DX12InternalReplayScope replay;
+		if (!RecordReadbackCopy(list, source, {}, nullptr, job)) {
+			std::lock_guard lock(job->lock);
+			SkipCommandLocked(*job, "readback_budget");
+		}
+	} catch (const std::bad_alloc &) {
+		DX12FrameAnalysis::LogCommandDumpSkip(directory, occurrence, L"FrameProducer", "allocation_failed", session);
+	}
+}
+
 void DX12FrameAnalysis::FinishCommandReadbacks(const wchar_t *directory, UINT64 captureId)
 {
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -822,9 +879,17 @@ void DX12FrameAnalysis::FinishCommandReadbacks(const wchar_t *directory, UINT64 
 		const auto *reason = job->reason;
 		auto bytes = std::move(job->bytes);
 		lock.unlock();
-		if (!reason && !WriteCommandBuffer(directory, job->occurrence, job->label, job->formats,
-			bytes.data(), bytes.size(), job->stride, captureId, job->generation))
+		if (!reason && job->producer) {
+			wchar_t name[64];
+			swprintf_s(name, L"producer-%06llu.%ls", static_cast<unsigned long long>(job->occurrence),
+				job->producer->rows ? L"dds" : L"buf");
+			if (!DX12ResourceDump::WriteFrameUpload(directory, captureId, *job->producer, name,
+				bytes.data(), bytes.size(), job->producerKind))
+				reason = "producer_write_failed";
+		} else if (!reason && !WriteCommandBuffer(directory, job->occurrence, job->label, job->formats,
+			bytes.data(), bytes.size(), job->stride, captureId, job->generation)) {
 			reason = job->generation == DX12ModGetReloadGenerationFast() ? "buffer_write_failed" : "configuration_reloaded";
+		}
 		if (reason)
 			LogCommandDumpSkip(directory, job->occurrence, job->label, reason, captureId);
 	}

@@ -130,10 +130,13 @@ public:
 
 	static void BeginFrameAnalysisCapture(LONG present)
 	{
-		DX12BindingTracker::BeginFrame();
+		if (!DX12FrameAnalysisState::IsCpuOnly())
+			DX12BindingTracker::BeginFrame();
 		DX12FrameAnalysis::BeginCapture();
-		DX12PrimeDescriptorHistoryForHunting();
-		DX12CaptureLedger::BeginCapture(static_cast<UINT64>(present));
+		if (!DX12FrameAnalysisState::IsCpuOnly()) {
+			DX12PrimeDescriptorHistoryForHunting();
+			DX12CaptureLedger::BeginCapture(static_cast<UINT64>(present));
+		}
 		DX12CommandListRuntime::BumpTrackingGeneration();
 		LARGE_INTEGER now{};
 		QueryPerformanceCounter(&now);
@@ -146,6 +149,8 @@ public:
 		const UINT64 frame = DX12FrameAnalysisState::CapturingSession();
 		if (!frame)
 			return 0;
+		if (DX12FrameAnalysisState::IsCpuOnly())
+			return DX12FrameAnalysisState::WaitForCpuDraws(frame) ? 0 : DX12FrameAnalysis::EndCapture(frame);
 		const UINT64 ledger = DX12CaptureLedger::CurrentCaptureSessionId();
 		// Another Present can cancel and arm a new capture while these bindings drain.
 		if (!ledger || !DX12FrameAnalysisState::IsCurrent(frame))
@@ -179,19 +184,25 @@ public:
 				QueryPerformanceCounter(&now);
 				DX12FrameAnalysis::LogCaptureFunc(dumpFrame, "FrameCaptureEnd",
 					"\"present\":%ld,\"mcp_qpc\":%lld", DX12RuntimeState::GetPresentCount(), now.QuadPart);
-				DX12BindingTracker::DrainPendingEvents("FrameCaptureEnd");
-				DX12CaptureLedger::EndCapture(ledger, dumpFrame);
-				DX12DumpFrameAnalysis(dumpFrame);
-				if (dumpShaders)
-					DX12DumpCapturedFrameShaders();
-				DX12CaptureLedger::Clear(ledger);
-				DX12FrameAnalysis::End(dumpFrame);
+				const bool cpuOnly = DX12FrameAnalysisState::IsCpuOnly();
+				if (!cpuOnly) {
+					DX12BindingTracker::DrainPendingEvents("FrameCaptureEnd");
+					DX12CaptureLedger::EndCapture(ledger, dumpFrame);
+				}
+				if (!cpuOnly || !DX12QueueCpuFrameAnalysisExport(dumpFrame, 0)) {
+					DX12DumpFrameAnalysis(dumpFrame);
+					if (dumpShaders)
+						DX12DumpCapturedFrameShaders();
+					if (!cpuOnly)
+						DX12CaptureLedger::Clear(ledger);
+					DX12FrameAnalysis::End(dumpFrame);
+				}
 			}
 		} else if (dumpShaders) {
 			FinishShaderDumpCapture();
 		} else if (DX12FrameAnalysis::IsCaptureRequested()) {
 			BeginFrameAnalysisCapture(DX12RuntimeState::GetPresentCount());
-		} else if (DX12ShaderDumpIsCaptureRequested() && !DX12FrameAnalysis::IsCapturing()) {
+		} else if (DX12ShaderDumpIsCaptureRequested() && !DX12FrameAnalysis::IsActive()) {
 			BeginShaderDumpCapture();
 		} else if (DX12ShaderDumpIsCapturingFrame() || DX12ModNeedsPreSkinningUavProbe()) {
 			DX12BindingTracker::BeginFrame();

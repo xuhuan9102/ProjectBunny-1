@@ -295,8 +295,8 @@ void TestSparseDrawScene(ID3D12Device *device)
 			Require(!DX12DrawHookFlow::TryForwardNoopDraw(miss.get(), replacement, forward) && forwarded == 1,
 				"stale PSO decisions cannot bypass a reload");
 			DX12RecordingVariants::Set(priorMask);
-			Require(DX12HotPathState::NeedsTextureHashTracking(replacement | DX12HotPathState::FLAG_HUNT_ENABLED),
-				"hunting can still request native texture hashes");
+			Require(!DX12HotPathState::NeedsTextureHashTracking(replacement | DX12HotPathState::FLAG_HUNT_ENABLED),
+				"buffer and shader Hunting does not add texture readback commands");
 		}
 		const bool diagnosticLog = smallPaletteTable && DX12DiagLog::Open();
 		{

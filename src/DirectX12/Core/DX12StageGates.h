@@ -55,6 +55,7 @@
 	X(MirrorCopySimple, mirror_copy_simple, Bit(Gate::DescriptorMirror)) \
 	X(MirrorDeferCbv, mirror_defer_cbv, Bit(Gate::MirrorCbv) | Bit(Gate::DescriptorCbv)) \
 	X(TextureHashEager, texture_hash_eager, 0) \
+	X(CaptureDescriptorInventory, capture_descriptor_inventory, Bit(Gate::DescriptorHeap)) \
 	X(NativePaletteViews, descriptor_native_palette_views, Bit(Gate::DescriptorHeap))
 
 namespace DX12StageGates
@@ -104,7 +105,8 @@ inline constexpr uint64_t MirrorSet =
 	Bit(Gate::MirrorCbv) | Bit(Gate::MirrorSrv) | Bit(Gate::MirrorUav) | Bit(Gate::MirrorFeedback) |
 	Bit(Gate::MirrorCopyRanges) | Bit(Gate::MirrorCopySimple);
 
-inline constexpr uint64_t Default = All & ~(Bit(Gate::ModDrawSrvStrict) | Bit(Gate::NativePaletteViews));
+inline constexpr uint64_t Default = All & ~(Bit(Gate::ModDrawSrvStrict) | Bit(Gate::NativePaletteViews) |
+	Bit(Gate::CaptureDescriptorInventory));
 inline std::atomic<uint64_t> requested{Default};
 inline std::atomic<uint64_t> effective{Default | LogicalContinuous | LogicalViewsContinuous | MirrorContinuous};
 
@@ -132,6 +134,32 @@ inline bool CompleteMirror()
 {
 	return (effective.load(std::memory_order_relaxed) & MirrorContinuous) != 0;
 }
+
+inline bool CanCaptureAllDescriptors()
+{
+	return Enabled(Gate::CaptureDescriptorInventory) || CompleteLogical();
+}
+
+inline bool CanCaptureDescriptorViews()
+{
+	return Enabled(Gate::CaptureDescriptorInventory) || CompleteLogicalViews();
+}
+
+inline thread_local bool captureDescriptorReads = false;
+
+class CaptureDescriptorReadScope
+{
+	const bool previous = captureDescriptorReads;
+
+public:
+	CaptureDescriptorReadScope() { captureDescriptorReads = Enabled(Gate::CaptureDescriptorInventory); }
+	~CaptureDescriptorReadScope() { captureDescriptorReads = previous; }
+	CaptureDescriptorReadScope(const CaptureDescriptorReadScope &) = delete;
+	CaptureDescriptorReadScope &operator=(const CaptureDescriptorReadScope &) = delete;
+};
+
+inline bool CanReadDescriptorRecords() { return CompleteLogical() || captureDescriptorReads; }
+inline bool CanReadDescriptorViewRecords() { return CompleteLogicalViews() || captureDescriptorReads; }
 
 template<class Ini>
 void Configure(const Ini &ini, bool huntingHudOnly, bool reload = false)
@@ -196,6 +224,14 @@ void Configure(const Ini &ini, bool huntingHudOnly, bool reload = false)
 		active &= ~Bit(Gate::ModDrawSrv);
 	if (mirror && (previouslyDeferred || (active & Bit(Gate::MirrorDeferCbv)) != 0))
 		active |= MirrorMayContainDeferredCbv;
+	const auto inventory = Bit(Gate::CaptureDescriptorInventory);
+	if (palettePolicy || (reload && !(previous & (inventory | LogicalContinuous))))
+		active &= ~inventory;
+	if (active & inventory) {
+		// Maintain current slot contents. Only F8 enables a capture history,
+		// and the normal draw/compute paths still use the logical read gates.
+		active |= LogicalSet | (chosen & (Bit(Gate::DescriptorReuse) | Bit(Gate::DescriptorHistory)));
+	}
 	requested.store(chosen, std::memory_order_relaxed);
 	effective.store(active, std::memory_order_relaxed);
 }

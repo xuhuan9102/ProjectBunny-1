@@ -6,6 +6,11 @@ static void TestResourceMapLifetime(ID3D12Device *device)
 	const D3D12_RANGE empty{}, written{0, sizeof(UINT)};
 	const auto caller = GetModuleHandleW(nullptr);
 	const auto generation = [&] { return DX12GetBufferContentGenerationForResource(resource); };
+	const auto inaccessible = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+	Require(inaccessible != nullptr, "allocate inaccessible source memory");
+	std::vector<uint8_t> snapshot;
+	Require(!DX12SnapshotMappedBytes(snapshot, inaccessible, 16), "a failed mapped read is handled before cache publication");
+	VirtualFree(inaccessible, 0, MEM_RELEASE);
 	const auto map = [&](UINT value) {
 		void *data = nullptr;
 		Check(Tracker::WrappedResourceMap(resource, 0, &empty, &data));

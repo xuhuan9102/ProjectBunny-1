@@ -1388,7 +1388,8 @@ static std::shared_ptr<const DX12DirectDrawBatch> PrepareDirectDrawBatch(
 		return {};
 	if (!DX12DirectDraw::reserveSlotsAtCreation.load(std::memory_order_relaxed))
 		return reject("Rm.DirectDrawSrvStartupDisabled");
-	if (DX12FrameAnalysisState::CapturesDraws() || DX12Mcp::Tracing.load(std::memory_order_relaxed))
+	if ((DX12FrameAnalysisState::CapturesDraws() && !DX12FrameAnalysisState::IsCpuOnly()) ||
+		DX12Mcp::Tracing.load(std::memory_order_relaxed))
 		return reject("Rm.DirectDrawSrvCaptureInProgress");
 	auto *runtime = DX12CommandListRuntime::GetStatePtrFast(list);
 	if (!runtime)

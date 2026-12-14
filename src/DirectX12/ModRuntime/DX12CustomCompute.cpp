@@ -1677,6 +1677,10 @@ void DX12DumpNamedResource(ID3D12Device *device, ID3D12GraphicsCommandList *comm
 	if (!(formats & DX12AnalysisOptions::BothFormats))
 		return;
 	if (gpuWritten) {
+		if (DX12FrameAnalysisState::IsCpuOnly()) {
+			DX12FrameAnalysis::LogCommandDumpSkip(directory, number, action.dump->label, "gpu_written_buffer_in_upload_capture", captureId);
+			return;
+		}
 		auto job = std::make_shared<DX12CommandBufferReadback>();
 		job->label = action.dump->label;
 		job->generation = generation;

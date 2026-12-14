@@ -127,6 +127,7 @@ public:
 	size_t written = 0;
 	size_t skipped = 0;
 	size_t failed = 0;
+	size_t capturedCalls = 0;
 	const char *reason = "";
 };
 

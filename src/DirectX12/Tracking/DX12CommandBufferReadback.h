@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+struct DX12FrameUpload;
+
 // F8 owns the ticket until the manifest is finished. Recorded command lists keep
 // a weak ticket and retain their staging pages across every legal execution.
 struct DX12CommandBufferReadback
@@ -23,7 +25,12 @@ struct DX12CommandBufferReadback
 	std::wstring label;
 	unsigned formats = 0;
 	UINT stride = 0;
+	std::shared_ptr<DX12FrameUpload> producer;
+	const char *producerKind = nullptr;
 };
 
 void DX12RecordCommandBufferReadback(ID3D12GraphicsCommandList *list, ID3D12Resource *source,
 	D3D12_RESOURCE_STATES state, UINT64 bytes, const std::shared_ptr<DX12CommandBufferReadback> &job);
+void DX12RecordFrameProducer(ID3D12GraphicsCommandList *list, ID3D12Resource *source,
+	D3D12_RESOURCE_STATES state, UINT64 bytes, UINT sourceSubresource, bool textureSource,
+	DX12FrameUpload upload, const char *producerKind);

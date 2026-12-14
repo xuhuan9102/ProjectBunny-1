@@ -5,8 +5,11 @@
 // Split out of Resources/DX12ResourceDump.h; include that umbrella header from existing code.
 #include "../DX12Runtime.h"
 #include "../../Core/CommandState/DX12AnalysisOptions.h"
+#include "../../Config/DX12HuntingHotkeys.h"
 #include <d3d11.h>
+#include <map>
 #include <set>
+#include <tuple>
 
 class DX12ResourceDump
 {
@@ -99,6 +102,314 @@ static bool HandleTextureDescription(unsigned options, const DX12FrameResourceBi
 	return true;
 }
 
+struct CpuIaReadbackBatch
+{
+	using ViewKey = std::tuple<UINT64, UINT64, UINT64>;
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	std::map<ViewKey, size_t> byView;
+	std::vector<DumpTask> tasks;
+	std::vector<std::vector<DumpTask>> aliases;
+};
+
+static bool WriteFrameUpload(const wchar_t *dir, UINT64 captureId, const DX12FrameUpload &upload,
+	const wchar_t *name, const void *bytes, size_t size, const char *origin)
+{
+	DumpTask task;
+	task.copyBytes = size;
+	task.isTexture = upload.rows != 0;
+	if (task.isTexture) {
+		task.desc = upload.surface;
+		task.textureLayouts.push_back({0, {task.desc.Format, static_cast<UINT>(task.desc.Width), task.desc.Height, 1, upload.rowPitch}});
+		task.textureRows.push_back(upload.rows);
+		task.textureRowSizes.push_back(upload.rowBytes);
+	}
+	const std::wstring path = std::wstring(dir) + L"\\" + name;
+	const bool written = DX12ResourceDumpFileWriter::WritePrimaryFile(path.c_str(), task, bytes);
+	DX12FrameAnalysis::LogCaptureFunc(captureId, "FrameUpload",
+		"\"type\":\"upload\",\"origin\":\"%s\",\"cmdlist\":\"%p\",\"resource\":\"%p\",\"source\":\"%p\","
+		"\"source_offset\":%llu,\"offset\":%llu,\"gpu_base\":\"0x%llx\",\"subresource\":%u,\"bytes\":%zu,"
+		"\"width\":%llu,\"height\":%u,\"format\":%u,\"file\":\"%S\",\"written\":%s",
+		origin, upload.commandList, upload.destination, upload.source, upload.sourceOffset, upload.destinationOffset,
+		upload.destinationGpuVa, upload.subresource, size, upload.surface.Width, upload.surface.Height,
+		static_cast<UINT>(upload.surface.Format), written ? name : L"", written ? "true" : "false");
+	return written;
+}
+
+static void WriteCpuUploads(const wchar_t *dir, UINT64 captureId, DX12FrameAnalysisDumpResult &result,
+	size_t iaBindings = 0, size_t rootBindings = 0)
+{
+	UINT64 skipped = 0;
+	const auto uploads = DX12FrameAnalysisState::TakeUploads(captureId, skipped);
+	result.skipped += static_cast<size_t>(skipped);
+	UINT number = 0;
+	for (const auto &upload : uploads) {
+		wchar_t name[64];
+		swprintf_s(name, L"upload-%06u.%ls", ++number, upload.rows ? L"dds" : L"buf");
+		if (WriteFrameUpload(dir, captureId, upload, name, upload.bytes.data(), upload.bytes.size(), "cpu_upload"))
+			++result.written;
+		else
+			++result.failed;
+	}
+	DX12FrameAnalysis::LogCaptureFunc(captureId, "FrameUploadSummary",
+		"\"mode\":\"%s\",\"uploads\":%zu,\"ia_bindings\":%zu,\"root_bindings\":%zu,\"skipped_uploads\":%llu",
+		DX12FrameAnalysisState::IsCpuOnly() ? "cpu_upload" : "descriptor_bindings", uploads.size(), iaBindings, rootBindings, skipped);
+}
+
+template <typename IaRows>
+static void WriteIaInputLayouts(const IaRows &rows, UINT64 captureId)
+{
+	std::unordered_set<UINT64> written;
+	for (const auto &row : rows) {
+		if (row.psoIndex && !row.inputLayout.elements.empty() && written.insert(row.psoIndex).second)
+			DX12FrameAnalysisManifest::WriteIaInputLayout(row.psoIndex, row.inputLayout, captureId);
+	}
+}
+
+static DX12FrameAnalysisDumpResult DumpCpuFrame(const wchar_t *dir, UINT64 captureId, bool metadataOnly)
+{
+	const auto frame = DX12FrameAnalysisState::TakeCpuFrame(captureId);
+	const auto &calls = frame.calls;
+	std::vector<DX12FrameResourceBinding> roots;
+	std::vector<FlatBufferRow> rows;
+	std::unordered_set<std::string> seen;
+	BindingEvent event;
+	for (const auto &call : calls) {
+		event.kind = call.compute ? "dispatch" : call.indexed ? "draw_indexed" : "draw";
+		event.serial = call.serial;
+		event.drawId = call.compute ? 0 : call.serial;
+		event.dispatchId = call.compute ? call.serial : 0;
+		event.resourceIdentityLimit = call.resourceIdentityLimit;
+		event.commandList = call.list;
+		event.pipelineState = call.pipeline;
+		event.graphicsRootSignature = call.compute ? nullptr : call.rootSignature;
+		event.computeRootSignature = call.compute ? call.rootSignature : nullptr;
+		event.shaderInfo = call.shaderInfo;
+		event.primitiveTopology = call.topology;
+		event.vertexCountPerInstance = call.indexed ? 0 : call.draw.IndexCountPerInstance;
+		event.indexCountPerInstance = call.indexed ? call.draw.IndexCountPerInstance : 0;
+		event.startVertexLocation = call.indexed ? 0 : call.draw.StartIndexLocation;
+		event.startIndexLocation = call.indexed ? call.draw.StartIndexLocation : 0;
+		event.baseVertexLocation = call.draw.BaseVertexLocation;
+		event.instanceCount = call.draw.InstanceCount;
+		event.startInstanceLocation = call.draw.StartInstanceLocation;
+		event.indexBuffer = call.ib;
+		event.indexBufferValid = call.ib.BufferLocation != 0;
+		DX12FrameAnalysisManifest::WriteCall(event.kind.c_str(),
+			call.serial, event.drawId, event.dispatchId, call.list, call.pipeline, call.shaderInfo,
+			call.topology, event.vertexCountPerInstance, event.indexCountPerInstance, event.startVertexLocation,
+			event.startIndexLocation, event.baseVertexLocation, event.instanceCount, event.startInstanceLocation,
+			call.dispatch.ThreadGroupCountX, call.dispatch.ThreadGroupCountY, call.dispatch.ThreadGroupCountZ,
+			event.indexBufferValid, call.ib.BufferLocation, call.ib.SizeInBytes, call.ib.Format);
+		if (call.huntDrawHash)
+			DX12FrameAnalysis::LogCaptureFunc(captureId, "DrawHuntIdentity",
+				"\"call_index\":%llu,\"draw_hash\":\"%016llx\",\"browse_ib_hash\":\"%08x\"",
+				static_cast<unsigned long long>(call.serial), static_cast<unsigned long long>(call.huntDrawHash), call.browseIbHash);
+		for (const auto &constants : call.inlineConstants)
+			DX12FrameAnalysisManifest::WriteRootConstants(call.serial, call.compute, constants, captureId);
+		if (!call.compute) {
+			for (UINT slot = 0; slot < call.vb.size(); ++slot) {
+				event.vertexBuffers[slot] = call.vb[slot];
+				event.vertexBufferValid[slot] = call.vb[slot].BufferLocation != 0;
+				if (event.vertexBufferValid[slot])
+					DX12BindingFrameExport::AddFrameIaBufferRow(&rows, event, "VB", slot);
+			}
+			if (event.indexBufferValid)
+				DX12BindingFrameExport::AddFrameIaBufferRow(&rows, event, "IB", 0);
+		}
+		for (const auto &root : call.roots) {
+			const RootDescriptorState descriptor{true, root.slot, root.type, root.address};
+			DX12BindingResourceExport::CollectFrameRootDescriptorBinding(&roots, event,
+				call.compute ? "compute_root" : "graphics_root", descriptor, &seen);
+		}
+	}
+	WriteIaInputLayouts(rows, captureId);
+	DX12FrameAnalysisDumpResult result;
+	result.capturedCalls = calls.size();
+	const DX12AnalysisOptions::Selection selection{DX12HuntingHotkeys::Instance().FrameCaptureSettings()};
+	using namespace DX12AnalysisOptions;
+	DX12ResourceDumpFileWriter::TextViews textViews;
+	using BufferKey = std::tuple<UINT64, UINT64, UINT64, UINT64, UINT, UINT, UINT, unsigned>;
+	std::map<BufferKey, std::pair<std::wstring, std::wstring>> files;
+	std::map<ID3D12CommandQueue *, CpuIaReadbackBatch> readbackBatches;
+	std::unordered_map<UINT64, ID3D12CommandQueue *> readbackDraws;
+	constexpr UINT64 iaReadbackBudget = 64ull << 20;
+	constexpr UINT64 rootReadbackBudget = 128ull << 20;
+	constexpr size_t iaReadbackLimit = 128;
+	constexpr size_t rootReadbackLimit = 1024;
+	UINT64 iaReadbackBytes = 0, rootReadbackBytes = 0;
+	size_t iaReadbackCount = 0, rootReadbackCount = 0;
+	if (!metadataOnly && DX12FrameAnalysisState::MatchesUploadTarget(nullptr)) {
+		for (const auto &call : calls) {
+			if (frame.queues.contains(call.submittedQueue))
+				readbackDraws.emplace(call.serial, call.submittedQueue);
+		}
+	}
+	DX12ResourceDumpIndexWriter indexWriter(dir, captureId, selection);
+	auto writeBufferResult = [&](const DumpTask &task, const char *status, const char *note) {
+		indexWriter.WriteIndexRow(nullptr, status, task, task.desc, task.sourceOffset, task.copyBytes,
+			task.sourceState, task.stateKnown, nullptr, task.primaryFile.empty() ? nullptr : task.primaryFile.c_str(),
+			note, task.textFile.empty() ? nullptr : task.textFile.c_str());
+	};
+	auto stageReadback = [&](DumpTask &task, UINT64 address, UINT64 generation, UINT64 eventSerial,
+		bool hasHeap, UINT heapType) {
+		const bool ia = task.sourceKind == DumpTaskSource::InputAssembler;
+		auto &readbackBytes = ia ? iaReadbackBytes : rootReadbackBytes;
+		auto &readbackCount = ia ? iaReadbackCount : rootReadbackCount;
+		const auto readbackBudget = ia ? iaReadbackBudget : rootReadbackBudget;
+		const auto readbackLimit = ia ? iaReadbackLimit : rootReadbackLimit;
+		const auto submission = readbackDraws.find(eventSerial);
+		if (submission == readbackDraws.end())
+			return ia ? "ia_submission_queue_unavailable" : "root_submission_queue_unavailable";
+		const auto [batchEntry, firstForQueue] = readbackBatches.try_emplace(submission->second);
+		auto &batch = batchEntry->second;
+		if (firstForQueue)
+			submission->second->GetDevice(IID_PPV_ARGS(&batch.device));
+		const CpuIaReadbackBatch::ViewKey key{address, task.copyBytes, generation};
+		if (const auto existing = batch.byView.find(key); existing != batch.byView.end()) {
+			batch.aliases[existing->second].push_back(std::move(task));
+			return static_cast<const char *>(nullptr);
+		}
+		const bool uploadHeap = hasHeap && (heapType == D3D12_HEAP_TYPE_UPLOAD || heapType == D3D12_HEAP_TYPE_GPU_UPLOAD);
+		if (!batch.device || !hasHeap || (!uploadHeap && heapType != D3D12_HEAP_TYPE_DEFAULT))
+			return "unsupported_readback_heap";
+		if (readbackCount >= readbackLimit || task.copyBytes > readbackBudget - readbackBytes)
+			return "frame_readback_budget";
+		if (!DX12ResourceDumpPrepare::RetainTaskSource(&task))
+			return task.skipNote;
+		// A fresh direct submission promotes a buffer that decayed to COMMON.
+		// CPU-visible upload heaps can be mapped without a GPU copy.
+		task.sourceState = uploadHeap ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON;
+		task.stateKnown = uploadHeap;
+		task.needsBarrier = false;
+		if (uploadHeap) {
+			task.directMap = true;
+			task.readbackOffset = task.sourceOffset;
+			readbackBytes += task.copyBytes;
+		} else if (!DX12ResourceDumpPrepare::CreateReadbackForTask(batch.device.Get(), &task, &readbackBytes)) {
+			DX12ResourceDumpPrepare::ReleaseTask(&task);
+			return task.skipNote;
+		}
+		batch.byView.emplace(key, batch.tasks.size());
+		batch.tasks.push_back(std::move(task));
+		batch.aliases.emplace_back();
+		++readbackCount;
+		return static_cast<const char *>(nullptr);
+	};
+	for (const auto &row : rows) {
+		const auto buffer = DX12BindingFrameExport::FrameIaBufferFromFlatRow(row);
+		const unsigned options = selection.Options(buffer.drawId, 0);
+		if (!metadataOnly && !(options & (buffer.role == "VB" ? Vb : Ib)))
+			continue;
+		DumpTask task;
+		task.sourceKind = DumpTaskSource::InputAssembler;
+		task.iaBuffer = buffer;
+		const bool resolved = DX12ResourceDumpPrepare::FillIaDumpTask(buffer, &task);
+		task.bufferFormats = BufferFormats(options);
+		if (!metadataOnly && resolved && task.bufferFormats && task.copyBytes <= DX12FrameAnalysisState::UploadBudget) {
+			const auto &resource = task.iaBuffer.resource;
+			const UINT64 generation = resource.resourceGeneration;
+			if (!generation || !buffer.resourceIdentityLimit || generation > buffer.resourceIdentityLimit) {
+				writeBufferResult(task, "metadata", "allocation_not_alive_at_draw");
+				++result.skipped;
+				continue;
+			}
+			const BufferKey key{buffer.viewGpuVa, task.copyBytes, generation,
+				buffer.psoIndex, buffer.slot, buffer.stride, buffer.format, task.bufferFormats};
+			auto [file, inserted] = files.try_emplace(key);
+			if (inserted) {
+				const uint8_t *data = nullptr;
+				size_t size = 0;
+				if (DX12TryGetBufferContent(buffer.viewGpuVa, task.copyBytes, &data, &size) && size == task.copyBytes) {
+					DX12ResourceDumpFileWriter::WriteMappedBindings(dir, task, {}, data, textViews);
+					file->second = {task.primaryFile, task.textFile};
+					if (task.primaryFile.empty())
+						++result.failed;
+					else
+						++result.written;
+				}
+			}
+			const auto &[primary, text] = file->second;
+			if (!primary.empty()) {
+				task.primaryFile = primary;
+				task.textFile = text;
+				writeBufferResult(task, "dumped", "cpu_buffer_cache");
+				continue;
+			}
+
+			const char *reason = stageReadback(task, buffer.viewGpuVa, generation, buffer.eventSerial,
+				resource.hasResourceHeapType, resource.resourceHeapType);
+			if (reason) {
+				writeBufferResult(task, "metadata", reason);
+				++result.skipped;
+			}
+		} else if (!metadataOnly && resolved) {
+			indexWriter.WriteIndexRow(nullptr, "metadata", task, task.desc, task.sourceOffset, task.copyBytes,
+				task.sourceState, task.stateKnown, nullptr, nullptr, "upload_capture");
+		} else {
+			DX12FrameAnalysisManifest::WriteIaBinding(buffer, task.desc, task.sourceOffset, buffer.viewSize,
+				task.sourceState, task.stateKnown, nullptr, nullptr, nullptr, captureId);
+		}
+	}
+	for (const auto &root : roots) {
+		const unsigned options = selection.Options(root.drawId, root.dispatchId);
+		const auto kind = DX12ResourceDumpCore::BindingOption(DX12ResourceDumpCore::BindingKindName(root));
+		if (metadataOnly || !(options & kind) || !BufferFormats(options)) {
+			WriteMetadataBinding(root, nullptr, nullptr, "root_gpu_address");
+			continue;
+		}
+		DumpTask task;
+		if (!DX12ResourceDumpPrepare::FillDescriptorDumpTask(nullptr, root, &task) || !task.copyBytes) {
+			WriteMetadataBinding(root, nullptr, nullptr, "unresolved_root_buffer");
+			++result.skipped;
+			continue;
+		}
+		task.bufferFormats = BufferFormats(options);
+		const auto &descriptor = task.binding.descriptor;
+		const UINT64 generation = descriptor.viewResourceGeneration;
+		if (!generation || !root.resourceIdentityLimit || generation > root.resourceIdentityLimit) {
+			writeBufferResult(task, "metadata", "allocation_not_alive_at_draw");
+			++result.skipped;
+			continue;
+		}
+		const char *reason = stageReadback(task, root.gpuVirtualAddress, generation, root.eventSerial,
+			descriptor.hasResourceHeapType, descriptor.resourceHeapType);
+		if (reason) {
+			writeBufferResult(task, "metadata", reason);
+			++result.skipped;
+		}
+	}
+	bool readbackAborted = false;
+	for (auto &[queue, batch] : readbackBatches) {
+		if (!readbackAborted)
+			DX12ResourceDumpGpuCopy::ExecuteReadbackCopyTasks(batch.device.Get(), queue, &batch.tasks, nullptr, &readbackAborted);
+		for (size_t i = 0; i < batch.tasks.size(); ++i) {
+			auto &task = batch.tasks[i];
+			std::vector<DumpTask *> aliases;
+			for (auto &alias : batch.aliases[i])
+				aliases.push_back(&alias);
+			const bool written = (task.copied || task.directMap) && DX12ResourceDumpFileWriter::MapAndWriteTask(dir, &task, aliases, textViews);
+			const char *method = task.directMap ? "upload_heap_map" :
+				task.sourceKind == DumpTaskSource::InputAssembler ? "ia_gpu_readback" : "root_gpu_readback";
+			const char *note = task.skipNote ? task.skipNote : written ? method : "readback_failed";
+			writeBufferResult(task, written ? "dumped" : "metadata", note);
+		for (const auto *alias : aliases)
+			writeBufferResult(*alias, alias->primaryFile.empty() ? "metadata" : "dumped", alias->skipNote ? alias->skipNote : note);
+			if (written)
+				++result.written;
+			else
+				++result.failed;
+		}
+		DX12ResourceDumpPrepare::ReleaseTasks(&batch.tasks);
+	}
+
+	if (textViews.deferred)
+		DX12FrameAnalysis::LogJsonFunc("BufferTextBudget", "\"text_views_deferred\":%llu",
+			static_cast<unsigned long long>(textViews.deferred));
+	WriteCpuUploads(dir, captureId, result, rows.size(), roots.size());
+	result.ok = result.failed == 0;
+	return result;
+}
+
 static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir, UINT64 captureId)
 {
 	DX12FrameAnalysisDumpResult result;
@@ -107,11 +418,15 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		result.reason = "missing_directory";
 		return result;
 	}
+	if (DX12FrameAnalysisState::IsCpuOnly())
+		return DumpCpuFrame(dir, captureId, DX12Mcp::MetadataOnlyFrame(dir));
 
+	DX12StageGates::CaptureDescriptorReadScope descriptorReads;
 	std::vector<DX12FrameResourceBinding> bindings;
 	DX12BindingResourceExport::GetCurrentFrameResourceBindings(&bindings);
 	std::vector<DX12FrameIaBufferBinding> iaBuffers;
 	DX12BindingFrameExport::GetCurrentFrameIaBuffersWithResourceBindings(&iaBuffers, bindings);
+	WriteIaInputLayouts(iaBuffers, captureId);
 	std::vector<DX12FrameOutputBinding> outputBindings;
 	DX12BindingResourceExport::GetCurrentFrameOutputBindings(&outputBindings);
 
@@ -808,11 +1123,12 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		untrackedDescriptorSlots, untrackedComputeUavSlots,
 		skippedDiscoveryDuplicates, skippedAbortedDuplicateAliases);
 	failed += indexWriter.failedDescriptions;
-	result.ok = failed == 0;
 	result.written = static_cast<size_t>(dumpedTextures) + dumpedBuffers + linked + indexWriter.writtenDescriptions;
 	result.skipped = skipped;
 	result.failed = failed;
-	result.reason = failed == 0 ? "" : "resource_failures";
+	WriteCpuUploads(dir, captureId, result);
+	result.ok = result.failed == 0;
+	result.reason = result.ok ? "" : "resource_failures";
 	return result;
 }
 

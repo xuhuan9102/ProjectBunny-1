@@ -1,5 +1,6 @@
 #include "DX12Core.h"
 #include "DX12CallerOutputs.h"
+#include "DX12FrameAnalysisState.h"
 
 void DX12OutputViews::Bind(ID3D12GraphicsCommandList *list) const
 {
@@ -19,6 +20,9 @@ bool DX12CallerOutputs::EnsureHeap(ID3D12Device *device, D3D12_DESCRIPTOR_HEAP_T
 
 static std::shared_ptr<const DX12OutputMetadata> CaptureOutputMetadata(const DX12OutputViews &views)
 {
+	std::optional<DX12StageGates::CaptureDescriptorReadScope> descriptorReads;
+	if (DX12FrameAnalysisState::CapturesDraws() && !DX12FrameAnalysisState::IsCpuOnly())
+		descriptorReads.emplace();
 	auto snapshot = std::make_shared<DX12OutputMetadata>();
 	std::array<SIZE_T, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> handles{};
 	for (UINT i = 0; i < views.colorCount; ++i)

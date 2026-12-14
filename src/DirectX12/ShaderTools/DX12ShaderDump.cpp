@@ -1496,20 +1496,6 @@ bool DX12GetPsoInputLayout(UINT64 psoIndex, DX12PsoInputLayoutInfo *layout)
 }
 
 
-static void SnapshotShadersAndPsos(std::vector<ShaderRecord> *shaders, std::vector<PsoRecord> *psos)
-{
-	if (!shaders || !psos)
-		return;
-
-	AcquireSRWLockShared(&gDumpLock);
-	*psos = gPsos;
-	shaders->clear();
-	shaders->reserve(gShaders.size());
-	for (const auto &item : gShaders)
-		shaders->push_back(item.second);
-	ReleaseSRWLockShared(&gDumpLock);
-}
-
 static void SnapshotFrameShadersAndPsos(
 	const std::vector<DX12PsoShaderInfo> &frameInfos,
 	std::vector<ShaderRecord> *shaders, std::vector<PsoRecord> *psos)
@@ -1600,21 +1586,21 @@ void DX12DumpFrameAnalysis(UINT64 session)
 		return;
 	DX12OverlayStatusState::SetStatus(L"F8 frame analysis dumping");
 
-	std::vector<ShaderRecord> shaders;
-	std::vector<PsoRecord> psos;
-	SnapshotShadersAndPsos(&shaders, &psos);
+	AcquireSRWLockShared(&gDumpLock);
+	const size_t shaders = gShaders.size(), psos = gPsos.size();
+	ReleaseSRWLockShared(&gDumpLock);
 
 	DX12_LOG("FrameAnalysisDumpBegin",
-		"\"shaders\":%zu,\"psos\":%zu", shaders.size(), psos.size());
+		"\"shaders\":%zu,\"psos\":%zu", shaders, psos);
 	{
 		char fields[2160] = "";
 		if (DX12JsonUtils::AppendWStringField(fields, sizeof(fields), "dir", dir) &&
-		    DX12JsonUtils::AppendRawField(fields, sizeof(fields), "shaders", std::to_string(shaders.size()).c_str()) &&
-		    DX12JsonUtils::AppendRawField(fields, sizeof(fields), "psos", std::to_string(psos.size()).c_str())) {
+		    DX12JsonUtils::AppendRawField(fields, sizeof(fields), "shaders", std::to_string(shaders).c_str()) &&
+		    DX12JsonUtils::AppendRawField(fields, sizeof(fields), "psos", std::to_string(psos).c_str())) {
 			DX12FrameAnalysis::LogJsonFunc("FrameAnalysisSummary", "%s", fields + 1);
 		} else {
 			DX12FrameAnalysis::LogJsonFunc("FrameAnalysisSummary",
-				"\"shaders\":%zu,\"psos\":%zu,\"dirOmitted\":true", shaders.size(), psos.size());
+				"\"shaders\":%zu,\"psos\":%zu,\"dirOmitted\":true", shaders, psos);
 		}
 	}
 	DX12BeginFrameAnalysisMetadataCache();
@@ -1626,8 +1612,13 @@ void DX12DumpFrameAnalysis(UINT64 session)
 	{
 		DX12FrameAnalysis::LogJsonFunc("FrameAnalysisSummarySkipped",
 			"\"bindingTrace\":0,\"resourceTable\":1,\"resourceMetadata\":1,\"psoResourceSummary\":1");
-		bindingTrace = TryDumpBindingTrace(dir);
+		if (!DX12FrameAnalysisState::IsCpuOnly())
+			bindingTrace = TryDumpBindingTrace(dir);
 		resourceFiles = TryDumpCurrentFrameResources(dir, captureId);
+		if (DX12FrameAnalysisState::IsCpuOnly()) {
+			bindingTrace.ok = resourceFiles.ok;
+			bindingTrace.written = resourceFiles.capturedCalls;
+		}
 	}
 	DX12EndFrameAnalysisMetadataCache();
 	DX12FrameAnalysis::FinishCommandReadbacks(dir, captureId);
@@ -1635,7 +1626,7 @@ void DX12DumpFrameAnalysis(UINT64 session)
 	DX12OverlayStatusState::SetStatus(L"F8 frame analysis complete");
 	DX12_LOG("FrameAnalysisDumpComplete",
 		"\"shaders\":%zu,\"psos\":%zu,\"bindingTrace\":%u,\"resourceTable\":%u,\"metadata\":%u,\"psoSummary\":%u,\"resourceFiles\":%u,\"resourceFilesRan\":%u,\"resourceFilesCompletedWithoutFailures\":%u,\"bindingTraceWritten\":%zu,\"resourceTableWritten\":%zu,\"metadataWritten\":%zu,\"resourceFilesWritten\":%zu,\"resourceFilesSkipped\":%zu,\"resourceFilesFailed\":%zu",
-		shaders.size(), psos.size(),
+		shaders, psos,
 		bindingTrace.ok ? 1 : 0,
 		resourceTable.ok ? 1 : 0,
 		metadata.ok ? 1 : 0,
@@ -1651,7 +1642,7 @@ void DX12DumpFrameAnalysis(UINT64 session)
 		resourceFiles.failed);
 	DX12FrameAnalysis::LogCaptureFunc(captureId, "FrameAnalysisComplete",
 		"\"shaders\":%zu,\"psos\":%zu,\"bindingTrace\":%u,\"resourceTable\":%u,\"metadata\":%u,\"psoSummary\":%u,\"resourceFiles\":%u,\"resourceFilesRan\":%u,\"resourceFilesCompletedWithoutFailures\":%u,\"bindingTraceWritten\":%zu,\"resourceTableWritten\":%zu,\"metadataWritten\":%zu,\"resourceFilesWritten\":%zu,\"resourceFilesSkipped\":%zu,\"resourceFilesFailed\":%zu",
-		shaders.size(), psos.size(),
+		shaders, psos,
 		bindingTrace.ok ? 1 : 0,
 		resourceTable.ok ? 1 : 0,
 		metadata.ok ? 1 : 0,
@@ -1665,6 +1656,45 @@ void DX12DumpFrameAnalysis(UINT64 session)
 		resourceFiles.written,
 		resourceFiles.skipped,
 		resourceFiles.failed);
+}
+
+struct CpuFrameExport
+{
+	HMODULE module;
+	UINT64 session;
+	UINT64 ledger;
+};
+
+static DWORD WINAPI ExportCpuFrame(void *argument)
+{
+	const CpuFrameExport job = *static_cast<CpuFrameExport *>(argument);
+	delete static_cast<CpuFrameExport *>(argument);
+	try {
+		DX12DumpFrameAnalysis(job.session);
+	} catch (const std::exception &) {
+		DX12FrameAnalysis::LogCaptureFunc(job.session, "FrameAnalysisExportFailed", "\"reason\":\"export_exception\"");
+	}
+	if (job.ledger)
+		DX12CaptureLedger::Clear(job.ledger);
+	DX12FrameAnalysis::End(job.session);
+	FreeLibraryAndExitThread(job.module, 0);
+}
+
+bool DX12QueueCpuFrameAnalysisExport(UINT64 session, UINT64 ledger)
+{
+	HMODULE module = nullptr;
+	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+			reinterpret_cast<LPCWSTR>(&ExportCpuFrame), &module))
+		return false;
+	auto *job = new (std::nothrow) CpuFrameExport{module, session, ledger};
+	const HANDLE thread = job ? CreateThread(nullptr, 0, &ExportCpuFrame, job, 0, nullptr) : nullptr;
+	if (!thread) {
+		delete job;
+		FreeLibrary(module);
+		return false;
+	}
+	CloseHandle(thread);
+	return true;
 }
 
 static void DX12DumpShaderRecords(

@@ -109,7 +109,7 @@ public:
 	if (task.sourceKind == DumpTaskSource::InputAssembler) {
 		DX12FrameAnalysisManifest::WriteIaBinding(
 			task.iaBuffer, desc, sourceOffset, copyBytes, sourceState,
-			hasCurrentState, filePath, textPath, description, captureId);
+			hasCurrentState, filePath, textPath, description, captureId, status, note);
 		return;
 	}
 

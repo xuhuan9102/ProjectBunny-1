@@ -12,7 +12,7 @@ class DX12SimulateContext;
 namespace DX12Mcp
 {
 enum class Call { Draw, DrawIndexed, Dispatch };
-enum class Binding { Ib, Vb, Cbv, Srv, Uav, Texture };
+enum class Binding { Ib, Vb, Cbv, Srv, Uav, Texture, SrvTexture, UavTexture };
 enum class ReadPhase : unsigned { Before, After };
 
 struct LiveSelector
@@ -24,6 +24,8 @@ struct LiveSelector
 	unsigned ordinal = 1;
 	unsigned frames = 30;
 	unsigned mipMin = 256;
+	unsigned arraySlice = 0;
+	D3D12_SHADER_VISIBILITY visibility = D3D12_SHADER_VISIBILITY_ALL;
 	const void *commandList = nullptr;
 	const void *resource = nullptr;
 	UINT64 offset = 0;
@@ -64,8 +66,10 @@ class ReadbackRecording
 	};
 
 	UINT64 id = 0;
+	UINT64 frameCapture = 0;
 	bool unknown = false;
 	std::vector<Transition> transitions;
+	bool LookupState(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES &state) const;
 
 public:
 	ReadbackRecording();
@@ -73,6 +77,7 @@ public:
 	void Observe(const D3D12_RESOURCE_BARRIER &barrier);
 	void Invalidate();
 	bool TryState(UINT64 request, ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES &state) const;
+	void RecordDispatchOutputs(ID3D12GraphicsCommandList *list, const DX12SimulateContext &runtime) const;
 	bool IsFresh(UINT64 request) const { return id == request && !unknown; }
 };
 
@@ -82,6 +87,7 @@ class LiveCall
 	LiveSource source;
 	UINT64 request = 0;
 	bool after = false;
+	bool cpuUpload = false;
 
 public:
 	LiveCall() = default;

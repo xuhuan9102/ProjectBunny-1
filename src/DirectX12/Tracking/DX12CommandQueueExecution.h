@@ -14,9 +14,10 @@ public:
 class DX12CommandQueueExecutionFlow
 {
 public:
-	using RegisterSubmittedCommandListFn = void (*)(IUnknown*);
+	using RegisterSubmittedCommandListFn = void (*)(IUnknown*, ID3D12CommandQueue*);
 
 	static void RegisterSubmittedCommandLists(
+		ID3D12CommandQueue *queue,
 		UINT numCommandLists,
 		ID3D12CommandList *const *commandLists,
 		RegisterSubmittedCommandListFn registerSubmittedCommandList)
@@ -24,7 +25,7 @@ public:
 		if (!registerSubmittedCommandList || !commandLists)
 			return;
 		for (UINT i = 0; i < numCommandLists; ++i)
-			registerSubmittedCommandList(commandLists[i]);
+			registerSubmittedCommandList(commandLists[i], queue);
 	}
 
 	static void Execute(
@@ -64,9 +65,13 @@ public:
 		DX12_DIAG_QPC(sliceBegin);
 		const bool shouldNotifySubmitted =
 			DX12ModNeedsCommandListSubmissionNotifications();
+		const bool capturesCpuFrame = DX12FrameAnalysisState::CapturesCpuFrame();
 		const bool shouldRegisterSubmitted =
 			DX12HuntIsEnabled() ||
+			capturesCpuFrame ||
 			DX12CaptureLedger::CurrentCaptureSessionId() != 0;
+		if (capturesCpuFrame && numCommandLists)
+			DX12FrameAnalysisState::RetainCpuSubmissionQueue(queue);
 		DX12_PROF_ADD_US_ITEMS(
 			"Queue.read_work_flags",
 			DX12_DIAG_ELAPSED_US(sliceBegin),
@@ -106,7 +111,7 @@ public:
 			}
 			if (shouldRegisterSubmitted) {
 				DX12_DIAG_QPC_RESET(sliceBegin);
-				RegisterSubmittedCommandLists(numCommandLists, commandLists, registerSubmittedCommandList);
+				RegisterSubmittedCommandLists(queue, numCommandLists, commandLists, registerSubmittedCommandList);
 				DX12_PROF_ADD_US_ITEMS(
 					"Queue.register_submitted_skip",
 					DX12_DIAG_ELAPSED_US(sliceBegin),
@@ -172,7 +177,7 @@ public:
 		}
 		if (shouldRegisterSubmitted) {
 			DX12_DIAG_QPC_RESET(sliceBegin);
-			RegisterSubmittedCommandLists(numCommandLists, commandLists, registerSubmittedCommandList);
+			RegisterSubmittedCommandLists(queue, numCommandLists, commandLists, registerSubmittedCommandList);
 			DX12_PROF_ADD_US_ITEMS(
 				"Queue.register_submitted",
 				DX12_DIAG_ELAPSED_US(sliceBegin),

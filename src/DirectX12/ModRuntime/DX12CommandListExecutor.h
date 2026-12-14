@@ -2741,7 +2741,7 @@ public:
 	{
 		if (action.kind == Bunny::CommandListActionKind::DumpResource) {
 			observedDynamicCommandState = true;
-			if (mExecuteCommands && mVm.Active() && DX12FrameAnalysisState::IsCapturing())
+			if (mExecuteCommands && mVm.Active() && DX12FrameAnalysisState::IsCapturing() && !DX12FrameAnalysisState::IsCpuOnly())
 				DX12DumpNamedResource(mDevice, mCommandList, mComputeSession.get(), mReloadGeneration, action);
 			return true;
 		}

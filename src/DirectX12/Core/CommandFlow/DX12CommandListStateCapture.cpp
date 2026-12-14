@@ -93,7 +93,7 @@ void DX12CommandListCommandRecorder::RecordExecuteBundle(
 
 bool DX12CommandListStateCapture::ShouldTrackBindings()
 {
-	const bool frameCapture = DX12FrameAnalysis::IsCapturing();
+	const bool frameCapture = DX12FrameAnalysis::IsCapturing() && !DX12FrameAnalysisState::IsCpuOnly();
 	const bool shaderDumpActive = DX12ShaderDumpIsBusy();
 	// Pre-skin dispatch probing can now consume the resident runtime snapshot
 	// directly, so keep the tracked binding path reserved for capture/debug
@@ -103,17 +103,17 @@ bool DX12CommandListStateCapture::ShouldTrackBindings()
 
 bool DX12CommandListStateCapture::ShouldTrackIaBindings()
 {
-	return DX12FrameAnalysis::IsCapturing() || DX12ShaderDumpIsBusy();
+	return (DX12FrameAnalysis::IsCapturing() && !DX12FrameAnalysisState::IsCpuOnly()) || DX12ShaderDumpIsBusy();
 }
 
 bool DX12CommandListStateCapture::ShouldTrackPipelineStateBindings()
 {
-	return DX12FrameAnalysis::IsCapturing() || DX12ShaderDumpIsBusy();
+	return (DX12FrameAnalysis::IsCapturing() && !DX12FrameAnalysisState::IsCpuOnly()) || DX12ShaderDumpIsBusy();
 }
 
 bool DX12CommandListStateCapture::ShouldTrackResourceStates()
 {
-	return DX12FrameAnalysis::IsCapturing() ||
+	return (DX12FrameAnalysis::IsCapturing() && !DX12FrameAnalysisState::IsCpuOnly()) ||
 		DX12ShaderDumpIsBusy() ||
 		DX12HuntNeedsHotPath() ||
 		// The async content readback pipeline transitions textures/buffers
@@ -125,7 +125,7 @@ bool DX12CommandListStateCapture::ShouldTrackResourceStates()
 
 bool DX12CommandListStateCapture::ShouldRecordBindingEvents()
 {
-	return DX12FrameAnalysis::IsCapturing() || DX12ShaderDumpIsBusy();
+	return (DX12FrameAnalysis::IsCapturing() && !DX12FrameAnalysisState::IsCpuOnly()) || DX12ShaderDumpIsBusy();
 }
 
 bool DX12CommandListStateCapture::ShouldTrackHuntIa()
@@ -139,7 +139,7 @@ bool DX12CommandListStateCapture::ShouldTrackPsoState()
 	return DX12HuntIsEnabled() || DX12ModHasActiveShaderOverrides() || DX12ModHasShaderFixes() ||
 		DX12ModNeedsPreSkinningUavProbe() ||
 		DX12HotPathState::HasAnyFlag(DX12HotPathState::HookWorkFlags, DX12HotPathState::FLAG_CUSTOM_COMPUTE) ||
-		shaderDumpActive;
+		DX12FrameAnalysis::IsCapturing() || shaderDumpActive;
 }
 
 DX12CommandListTrackingState DX12CommandListStateCapture::MakeTrackingState()

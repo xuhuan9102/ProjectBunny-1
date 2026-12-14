@@ -239,9 +239,9 @@ public:
 		if (!deferredRestoreDone)
 			RestoreDeferredReplacementsBeforeBindingMutation(commandList);
 		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-		const bool needsResidentBinding = graphics ?
+		const bool needsResidentBinding = (flags & DX12HotPathState::FLAG_CPU_FRAME_CAPTURE) != 0 || (graphics ?
 			DX12HotPathState::NeedsGraphicsResidentRootValueState(flags) :
-			DX12HotPathState::NeedsComputeResidentDescriptorState(flags);
+			DX12HotPathState::NeedsComputeResidentDescriptorState(flags));
 		if (needsResidentBinding) {
 			if (graphics) {
 				if (runtimeState)
@@ -289,9 +289,9 @@ public:
 		if (!deferredRestoreDone)
 			RestoreDeferredReplacementsBeforeBindingMutation(commandList);
 		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-		const bool needsResidentBinding = graphics ?
+		const bool needsResidentBinding = (flags & DX12HotPathState::FLAG_CPU_FRAME_CAPTURE) != 0 || (graphics ?
 			DX12HotPathState::NeedsGraphicsResidentRootValueState(flags) :
-			DX12HotPathState::NeedsComputeResidentDescriptorState(flags);
+			DX12HotPathState::NeedsComputeResidentDescriptorState(flags));
 		if (needsResidentBinding) {
 			if (graphics) {
 				if (runtimeState)
@@ -342,9 +342,9 @@ public:
 		if (!deferredRestoreDone)
 			RestoreDeferredReplacementsBeforeBindingMutation(commandList);
 		const UINT64 flags = DX12HotPathState::HookWorkFlags.load(std::memory_order_relaxed);
-		const bool needsResidentBinding = graphics ?
+		const bool needsResidentBinding = (flags & DX12HotPathState::FLAG_CPU_FRAME_CAPTURE) || (graphics ?
 			DX12HotPathState::NeedsGraphicsResidentRootDescriptorState(flags) :
-			DX12HotPathState::NeedsComputeResidentDescriptorState(flags);
+			DX12HotPathState::NeedsComputeResidentDescriptorState(flags));
 		if (needsResidentBinding) {
 			if (graphics) {
 				if (runtimeState)

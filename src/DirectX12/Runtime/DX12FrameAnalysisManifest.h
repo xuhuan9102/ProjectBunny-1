@@ -198,6 +198,22 @@ public:
 class DX12FrameAnalysisManifest
 {
 public:
+	static void WriteRootConstants(UINT64 call, bool compute, const RootConstantsState &constants, UINT64 captureId = 0)
+	{
+		if (!constants.valid || !constants.maxSet)
+			return;
+		std::string words;
+		for (UINT i = 0; i < constants.maxSet && i < ARRAYSIZE(constants.values); ++i) {
+			if (i)
+				words += ',';
+			words += constants.valueValid[i] ? std::to_string(constants.values[i]) : "null";
+		}
+		DX12FrameAnalysis::LogCaptureFunc(captureId, "RootConstants",
+			"\"kind\":\"ROOT_CONSTANTS\",\"call_index\":%llu,\"bind\":\"%s\",\"root\":%u,\"words\":[%s]",
+			static_cast<unsigned long long>(call), compute ? "compute_root" : "graphics_root",
+			constants.rootParameterIndex, words.c_str());
+	}
+
 	static void WriteCall(
 		const char *functionName, UINT64 eventSerial, UINT64 drawId, UINT64 dispatchId,
 		ID3D12GraphicsCommandList *commandList, ID3D12PipelineState *pipelineState,
@@ -346,11 +362,30 @@ public:
 		DX12FrameAnalysisState::LogJsonFields(buffer, nullptr, captureId);
 	}
 
+	static void WriteIaInputLayout(UINT64 pso, const DX12PsoInputLayoutInfo &layout, UINT64 captureId)
+	{
+		for (size_t i = 0; i < layout.elements.size(); ++i) {
+			const auto &element = layout.elements[i];
+			char semantic[256];
+			DX12JsonUtils::EscapeString(semantic, sizeof(semantic), element.semanticName.c_str());
+			char fields[640];
+			sprintf_s(fields, sizeof(fields),
+				"\"func\":\"IaInputElement\",\"pso\":%llu,\"element\":%zu,"
+				"\"semantic\":%s,\"semantic_index\":%u,\"format\":%u,\"slot\":%u,"
+				"\"byte_offset\":%u,\"input_class\":%u,\"instance_step_rate\":%u",
+				static_cast<unsigned long long>(pso), i, semantic, element.semanticIndex,
+				static_cast<UINT>(element.format), element.inputSlot, element.resolvedByteOffset,
+				static_cast<UINT>(element.inputSlotClass), element.instanceDataStepRate);
+			DX12FrameAnalysisState::LogJsonFields(fields, nullptr, captureId);
+		}
+	}
+
 	static void WriteIaBinding(
 		const DX12FrameIaBufferBinding &buffer,
 		const D3D12_RESOURCE_DESC &desc, UINT64 sourceOffset, UINT64 copyBytes,
 		D3D12_RESOURCE_STATES sourceState, bool hasCurrentState,
-		const wchar_t *filePath, const wchar_t *textPath = nullptr, const wchar_t *descriptionPath = nullptr, UINT64 captureId = 0)
+		const wchar_t *filePath, const wchar_t *textPath = nullptr, const wchar_t *descriptionPath = nullptr,
+		UINT64 captureId = 0, const char *status = nullptr, const char *note = nullptr)
 	{
 		char vs[32], ps[32], cs[32], hash[16];
 		char huntHash[16];
@@ -382,6 +417,9 @@ public:
 		char roleJson[32], dimJson[32], fmtNameJson[64], skinSourceJson[64];
 		char producerBindJson[64], hashJson[32], huntHashJson[32], fileHashJson[32];
 		char fileJson[512], textJson[512], resourceJson[32];
+		char statusJson[64], noteJson[160];
+		DX12JsonUtils::EscapeString(statusJson, sizeof(statusJson), status ? status : (filePath && filePath[0] ? "dumped" : "metadata"));
+		DX12JsonUtils::EscapeString(noteJson, sizeof(noteJson), note ? note : "");
 		FormatOptionalFile(textPath, textJson, sizeof(textJson));
 		char descriptionJson[512];
 		FormatOptionalFile(descriptionPath, descriptionJson, sizeof(descriptionJson));
@@ -405,7 +443,7 @@ public:
 			DX12FrameAnalysisManifestFormatUtils::DedupedFileName(filePath));
 		sprintf_s(resourceJson, sizeof(resourceJson), "\"%p\"", buffer.resource.resource);
 
-		char buffer2[3072];
+		char buffer2[3328];
 		const bool ib = buffer.role == "IB";
 		sprintf_s(buffer2, sizeof(buffer2),
 			"\"func\":\"BindIA\","
@@ -447,6 +485,7 @@ public:
 			"\"producer_root\":%u,"
 			"\"producer_reg\":%u,"
 			"\"file\":%s,\"description\":%s,\"text\":%s,"
+			"\"status\":%s,\"note\":%s,"
 			"\"hunt_hash\":%s,"
 			"\"hash\":%s,"
 			"\"file_hash\":%s",
@@ -488,6 +527,7 @@ public:
 			buffer.producerRootParameterIndex,
 			buffer.producerShaderRegister,
 			fileJson, descriptionJson, textJson,
+			statusJson, noteJson,
 			huntHashJson,
 			hashJson,
 			fileHashJson);
@@ -593,8 +633,11 @@ public:
 			"\"dim\":%s,"
 			"\"width\":%llu,"
 			"\"height\":%u,"
+			"\"depth_or_array_size\":%u,"
+			"\"mip_levels\":%u,"
 			"\"fmt\":%u,"
 			"\"fmt_name\":%s,"
+			"\"view_format\":%u,"
 			"\"view_dimension\":%u,"
 			"\"first_element\":%llu,"
 			"\"num_elements\":%u,"
@@ -634,8 +677,11 @@ public:
 			dimJson,
 			static_cast<unsigned long long>(desc.Width),
 			desc.Height,
+			static_cast<UINT>(desc.DepthOrArraySize),
+			static_cast<UINT>(desc.MipLevels),
 			static_cast<UINT>(desc.Format),
 			fmtNameJson,
+			static_cast<UINT>(descriptor.viewFormat),
 			descriptor.viewDimension,
 			static_cast<unsigned long long>(descriptor.firstElement),
 			descriptor.numElements,

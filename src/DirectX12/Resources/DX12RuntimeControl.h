@@ -394,22 +394,25 @@ public:
 		return (actions & static_cast<LONG>(action)) != 0;
 	}
 
-	static bool RunFrameAnalysisRequest()
+	static bool RunFrameAnalysisRequest(bool metadataOnly = false, const void *uploadTarget = nullptr)
 	{
-		if (!DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory)) {
-			DX12OverlayStatusState::SetWarning(L"Frame analysis requires continuous SRV/UAV views and descriptor history");
-			return false;
-		}
+		using Mode = DX12FrameAnalysisState::Mode;
+		const bool useBindings = !uploadTarget && DX12StageGates::Enabled(DX12StageGates::Gate::DescriptorHistory);
+		const auto mode = useBindings ? Mode::Bindings : metadataOnly ? Mode::DrawMetadata : Mode::Uploads;
 		DX12_LOG("DX12UiAction", "\"action\":\"FrameAnalysisRequest\"");
 		if (DX12FrameAnalysis::IsActive() || DX12ShaderDumpIsBusy())
 			return false;
-		if (!DX12RuntimeState::IsHuntingMode()) {
+		if (useBindings && !DX12RuntimeState::IsHuntingMode()) {
 			DX12_LOG("FrameAnalysisBeginFailed", "\"reason\":\"requires_hunting_mode\"");
 			DX12OverlayStatusState::SetWarning(L"Enable Hunting before Frame Dump");
 			return false;
 		}
-		if (DX12FrameAnalysis::Begin()) {
-			DX12FrameAnalysis::LogJsonFunc("FrameAnalysisArmed", nullptr);
+		if (DX12FrameAnalysis::Begin(mode, uploadTarget)) {
+			DX12FrameAnalysis::LogJsonFunc("FrameAnalysisArmed",
+				"\"scope\":\"%s\",\"table_views\":%s,\"table_cbv\":%s",
+				useBindings ? "descriptor_bindings" : "native_addresses_and_uploads",
+				useBindings ? "true" : "false",
+				useBindings && DX12StageGates::CanCaptureAllDescriptors() ? "true" : "false");
 			DX12FrameAnalysis::RequestCapture();
 			DX12OverlayStatusState::SetStatus(L"Frame analysis armed");
 			return true;

@@ -1,7 +1,9 @@
 #include "DX12Presentation.h"
 #include "Runtime/DX12Mcp.h"
 #include "Runtime/DX12McpReadback.h"
+#include "Tracking/DX12CommandBufferReadback.h"
 #include "DirectX11/DHash64Gpu.h"
+#include "DirectXTex/DirectXTex.h"
 
 #include <algorithm>
 #include <mutex>
@@ -33,6 +35,9 @@ struct LiveJob
 	UINT64 pso = 0;
 	DX12PsoShaderInfo shaders;
 	unsigned mip = 0;
+	UINT width = 0;
+	UINT height = 0;
+	DXGI_FORMAT textureFormat = DXGI_FORMAT_UNKNOWN;
 	std::string bytes[2];
 	std::string dhash;
 };
@@ -66,7 +71,9 @@ std::string Describe()
 		",\"vs\":" + (job.shaders.hasVS ? Hex(job.shaders.vs) : "null") +
 		",\"ps\":" + (job.shaders.hasPS ? Hex(job.shaders.ps) : "null") +
 		",\"cs\":" + (job.shaders.hasCS ? Hex(job.shaders.cs) : "null") +
-		",\"mip\":" + std::to_string(job.mip) + ",\"dhash\":" + (job.dhash.empty() ? "null" : job.dhash) + "}";
+		",\"mip\":" + std::to_string(job.mip) + ",\"width\":" + std::to_string(job.width) +
+		",\"height\":" + std::to_string(job.height) + ",\"dxgi_format\":" + std::to_string(job.textureFormat) +
+		",\"dhash\":" + (job.dhash.empty() ? "null" : job.dhash) + "}";
 }
 
 void ResetJob(const LiveSelector &selector)
@@ -79,6 +86,26 @@ void ResetJob(const LiveSelector &selector)
 	job.framesRemaining = selector.frames;
 	job.state = "searching";
 	pending.store(true, std::memory_order_release);
+}
+
+bool PublishMappedUpload(LiveCopy copy, const LiveSource &source)
+{
+	const UINT64 width = source.resource->GetDesc().Width;
+	if (!source.bytes || source.bytes > MaxBytes || source.offset >= width || source.bytes > width - source.offset)
+		return false;
+	const D3D12_RANGE range{static_cast<SIZE_T>(source.offset), static_cast<SIZE_T>(source.offset + source.bytes)};
+	void *mapped = nullptr;
+	if (FAILED(source.resource->Map(0, &range, &mapped)) || !mapped)
+		return false;
+	bool published = true;
+	try {
+		LivePublish(copy, static_cast<const uint8_t *>(mapped) + source.offset, static_cast<size_t>(source.bytes));
+	} catch (const std::bad_alloc &) {
+		published = false;
+	}
+	const D3D12_RANGE written{0, 0};
+	source.resource->Unmap(0, &written);
+	return published;
 }
 
 bool Retain(ID3D12Resource *resource, LiveSource &source)
@@ -119,8 +146,84 @@ bool BufferRange(UINT64 address, UINT64 viewSize, const LiveSelector &selector, 
 
 bool MatchShader(const LiveSelector &selector, const DX12PsoShaderInfo &shaders)
 {
+	if (selector.shader && selector.visibility == D3D12_SHADER_VISIBILITY_VERTEX)
+		return shaders.hasVS && shaders.vs == selector.shader;
+	if (selector.shader && selector.visibility == D3D12_SHADER_VISIBILITY_PIXEL)
+		return shaders.hasPS && shaders.ps == selector.shader;
 	return !selector.shader || (shaders.hasVS && shaders.vs == selector.shader) ||
 		(shaders.hasPS && shaders.ps == selector.shader) || (shaders.hasCS && shaders.cs == selector.shader);
+}
+
+bool IsTextureBinding(Binding binding)
+{
+	return binding == Binding::Texture || binding == Binding::SrvTexture || binding == Binding::UavTexture;
+}
+
+const char *FindTexture(const DX12DescriptorSummary &descriptor, const LiveSelector &selector, LiveSource &source)
+{
+	if (!Retain(descriptor.resource, source))
+		return "unsupported_texture_view";
+	const auto desc = source.resource->GetDesc();
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
+		(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+		return "unsupported_texture_view";
+
+	unsigned base = 0, mips = 1, slice = 0, slices = 1;
+	if (selector.binding == Binding::UavTexture) {
+		if (descriptor.hasDesc) {
+			if ((descriptor.viewDimension != D3D12_UAV_DIMENSION_TEXTURE2D &&
+				descriptor.viewDimension != D3D12_UAV_DIMENSION_TEXTURE2DARRAY) || descriptor.texturePlaneSlice)
+				return "unsupported_texture_view";
+			base = descriptor.textureMipSlice;
+			slice = descriptor.textureFirstArraySlice;
+			slices = descriptor.textureArraySize;
+			source.sampleFormat = static_cast<DXGI_FORMAT>(descriptor.viewFormat);
+		} else if (desc.DepthOrArraySize == 1) {
+			source.sampleFormat = desc.Format;
+		} else {
+			return "unsupported_texture_view";
+		}
+	} else {
+		const auto &srv = descriptor.srvDesc;
+		if (descriptor.hasSrvDesc && srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && !srv.Texture2D.PlaneSlice) {
+			base = srv.Texture2D.MostDetailedMip;
+			mips = srv.Texture2D.MipLevels;
+		} else if (selector.binding == Binding::SrvTexture && descriptor.hasSrvDesc &&
+			srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY && !srv.Texture2DArray.PlaneSlice) {
+			base = srv.Texture2DArray.MostDetailedMip;
+			mips = srv.Texture2DArray.MipLevels;
+			slice = srv.Texture2DArray.FirstArraySlice;
+			slices = srv.Texture2DArray.ArraySize;
+		} else if (selector.binding == Binding::SrvTexture && descriptor.hasSrvDesc &&
+			srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE) {
+			base = srv.TextureCube.MostDetailedMip;
+			mips = srv.TextureCube.MipLevels;
+			slices = 6;
+		} else if (selector.binding == Binding::SrvTexture && descriptor.hasSrvDesc &&
+			srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY && srv.TextureCubeArray.NumCubes <= UINT_MAX / 6) {
+			base = srv.TextureCubeArray.MostDetailedMip;
+			mips = srv.TextureCubeArray.MipLevels;
+			slice = srv.TextureCubeArray.First2DArrayFace;
+			slices = srv.TextureCubeArray.NumCubes * 6;
+		} else if (!descriptor.hasSrvDesc && desc.DepthOrArraySize == 1) {
+			mips = desc.MipLevels;
+		} else {
+			return "unsupported_texture_view";
+		}
+		if (selector.binding == Binding::Texture && (desc.DepthOrArraySize != 1 ||
+			(descriptor.hasSrvDesc && srv.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)))
+			return "unsupported_texture_view";
+		source.sampleFormat = descriptor.hasSrvDesc ? srv.Format : desc.Format;
+	}
+	if (source.sampleFormat == DXGI_FORMAT_UNKNOWN || base >= desc.MipLevels || !mips ||
+		slice >= desc.DepthOrArraySize || selector.arraySlice >= (std::min)(slices, unsigned{desc.DepthOrArraySize} - slice))
+		return "unsupported_texture_view";
+	const unsigned last = base + (std::min)(mips, unsigned{desc.MipLevels} - base) - 1;
+	unsigned mip = selector.mipMin ? last : base;
+	while (mip > base && ((std::min)(desc.Width, UINT64{desc.Height}) >> mip) < selector.mipMin)
+		--mip;
+	source.subresource = mip + (slice + selector.arraySlice) * desc.MipLevels;
+	return nullptr;
 }
 
 const char *FindBinding(ID3D12GraphicsCommandList *list, const DX12SimulateContext &runtime,
@@ -148,19 +251,25 @@ const char *FindBinding(ID3D12GraphicsCommandList *list, const DX12SimulateConte
 		return BufferRange(vb.BufferLocation, vb.SizeInBytes, selector, source) ? nullptr : "buffer_range_unresolved";
 	}
 	const auto type = selector.binding == Binding::Cbv ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
-		selector.binding == Binding::Uav ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		selector.binding == Binding::Uav || selector.binding == Binding::UavTexture ?
+		D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	const bool tables = selector.binding == Binding::Cbv ?
+		DX12StageGates::CanCaptureAllDescriptors() : DX12StageGates::CanCaptureDescriptorViews();
+	DX12StageGates::CaptureDescriptorReadScope descriptorReads;
 	std::vector<DX12CurrentShaderResourceBinding> bindings;
-	// The register-specific query targets graphics fast paths. The general
-	// query also resolves compute root descriptors and descriptor tables.
-	DX12BindingTracker::GetCurrentShaderResourceBindings(list, call == Call::Dispatch, type, &bindings);
+	DX12BindingTracker::GetCurrentShaderResourceBindingsByRegister(list, call == Call::Dispatch, type,
+		selector.slot, selector.space, &bindings, D3D12_ROOT_SIGNATURE_FLAG_NONE, true);
 	const DX12CurrentShaderResourceBinding *match = nullptr;
 	for (const auto &item : bindings) {
-		if (item.shaderRegister != selector.slot || item.registerSpace != selector.space)
+		if ((!tables && !item.rootDescriptor) || (selector.visibility != D3D12_SHADER_VISIBILITY_ALL &&
+			item.shaderVisibility != D3D12_SHADER_VISIBILITY_ALL && item.shaderVisibility != selector.visibility))
 			continue;
 		if (selector.resource && item.descriptor.resource != selector.resource &&
 			!item.rootDescriptor)
 			continue;
 		if (match) {
+			if (match->rootDescriptor && item.rootDescriptor && match->gpuVirtualAddress == item.gpuVirtualAddress)
+				continue;
 			// Graphics can expose the exact same view in VS and PS tables.
 			// Treat those bindings as aliases only when their byte ranges agree.
 			const auto &first = match->descriptor;
@@ -175,36 +284,13 @@ const char *FindBinding(ID3D12GraphicsCommandList *list, const DX12SimulateConte
 		match = &item;
 	}
 	if (!match)
-		return "no_binding";
+		return tables ? "no_binding" : "no_root_binding_descriptor_table_untracked";
 	const auto &descriptor = match->descriptor;
-	if (selector.binding == Binding::Texture) {
-		if (!match->hasDescriptor || !Retain(descriptor.resource, source))
-			return "unsupported_texture_view";
-		const auto desc = source.resource->GetDesc();
-		auto srv = descriptor.srvDesc;
-		if (!descriptor.hasSrvDesc) {
-			srv.Format = desc.Format;
-			srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-			srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-			srv.Texture2D.MipLevels = desc.MipLevels;
-		}
-		const unsigned base = srv.Texture2D.MostDetailedMip;
-		if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 ||
-			desc.SampleDesc.Count != 1 || base >= desc.MipLevels || srv.Texture2D.PlaneSlice ||
-			srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D || srv.Format == DXGI_FORMAT_UNKNOWN ||
-			(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
-			!srv.Texture2D.MipLevels || srv.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
-			return "unsupported_texture_view";
-		const unsigned last = base + (std::min)(srv.Texture2D.MipLevels, unsigned{desc.MipLevels} - base) - 1;
-		unsigned mip = selector.mipMin ? last : base;
-		while (mip > base && ((std::min)(desc.Width, UINT64{desc.Height}) >> mip) < selector.mipMin)
-			--mip;
-		source.subresource = mip;
-		source.sampleFormat = srv.Format;
-		return nullptr;
-	}
+	if (IsTextureBinding(selector.binding))
+		return match->hasDescriptor ? FindTexture(descriptor, selector, source) : "unsupported_texture_view";
 	const UINT64 address = match->gpuVirtualAddress ? match->gpuVirtualAddress : descriptor.gpuVirtualAddress;
-	const UINT64 viewSize = descriptor.bufferViewBytes ? descriptor.bufferViewBytes :
+	const UINT64 viewSize = match->rootDescriptor && selector.binding == Binding::Cbv ? D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16ull :
+		descriptor.bufferViewBytes ? descriptor.bufferViewBytes :
 		(descriptor.cbvSize ? descriptor.cbvSize : descriptor.viewSize);
 	if (address && BufferRange(address, viewSize, selector, source))
 		return nullptr;
@@ -257,13 +343,16 @@ ReadbackRecording::ReadbackRecording() { Reset(); }
 void ReadbackRecording::Reset()
 {
 	id = LiveCaptureId.load(std::memory_order_relaxed);
+	frameCapture = DX12FrameAnalysisState::CapturesUploads() ? DX12FrameAnalysisState::CapturingSessionFast() : 0;
 	transitions.clear();
 	unknown = false;
 }
 
 void ReadbackRecording::Observe(const D3D12_RESOURCE_BARRIER &barrier)
 {
-	if (!id || id != LiveCaptureId.load(std::memory_order_relaxed) || unknown)
+	const bool live = id && id == LiveCaptureId.load(std::memory_order_relaxed);
+	const bool frame = frameCapture && frameCapture == DX12FrameAnalysisState::CapturingSessionFast();
+	if (unknown || (!live && !frame))
 		return;
 	if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
 		Invalidate();
@@ -287,15 +376,18 @@ void ReadbackRecording::Observe(const D3D12_RESOURCE_BARRIER &barrier)
 
 void ReadbackRecording::Invalidate()
 {
-	if (id)
+	if (id || frameCapture)
 		unknown = true;
 }
 
 bool ReadbackRecording::TryState(UINT64 request, ID3D12Resource *resource, UINT subresource,
 	D3D12_RESOURCE_STATES &state) const
 {
-	if (!IsFresh(request))
-		return false;
+	return IsFresh(request) && LookupState(resource, subresource, state);
+}
+
+bool ReadbackRecording::LookupState(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES &state) const
+{
 	for (auto it = transitions.rbegin(); it != transitions.rend(); ++it) {
 		if (it->resource != resource ||
 			(it->subresource != subresource && it->subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES))
@@ -304,6 +396,33 @@ bool ReadbackRecording::TryState(UINT64 request, ID3D12Resource *resource, UINT 
 		return it->known;
 	}
 	return false;
+}
+
+void ReadbackRecording::RecordDispatchOutputs(ID3D12GraphicsCommandList *list, const DX12SimulateContext &runtime) const
+{
+	if (!frameCapture || unknown || frameCapture != DX12FrameAnalysisState::CapturingSessionFast())
+		return;
+	std::array<UINT64, MaxRootParameters> seen{};
+	size_t count = 0;
+	for (const auto &root : runtime.computeRootDescriptors) {
+		if (!root.valid || !root.address || root.type != D3D12_ROOT_PARAMETER_TYPE_UAV ||
+			std::find(seen.begin(), seen.begin() + count, root.address) != seen.begin() + count)
+			continue;
+		seen[count++] = root.address;
+		DX12BufferResourceSummary buffer;
+		D3D12_RESOURCE_STATES state{};
+		if (!DX12ResolveBufferResourceByGpuVa(root.address, 1, &buffer) ||
+			!DX12FrameAnalysisState::MatchesUploadTarget(buffer.resource) ||
+			!LookupState(buffer.resource, 0, state) || state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+			continue;
+		DX12FrameUpload upload;
+		upload.commandList = list;
+		upload.source = upload.destination = buffer.resource;
+		upload.sourceOffset = upload.destinationOffset = buffer.resourceOffset;
+		upload.destinationGpuVa = buffer.gpuVirtualAddress;
+		const UINT64 bytes = (std::min)(buffer.resourceDesc.Width - buffer.resourceOffset, UINT64{MaxBytes});
+		DX12RecordFrameProducer(list, buffer.resource, state, bytes, 0, false, std::move(upload), "dispatch_root_uav");
+	}
 }
 
 LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext &runtime,
@@ -327,23 +446,24 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 		return;
 	if (!MatchShader(selector, shaders))
 		return;
-	const char *failure = nullptr;
-	if (!recording.IsFresh(id))
-		failure = "recording_state_unavailable";
-	else if (!allowed || target->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE)
-		failure = "copy_forbidden_in_recording";
-	else
-		failure = FindBinding(target, runtime, selector, call, count, first, source);
+	const char *failure = FindBinding(target, runtime, selector, call, count, first, source);
 	D3D12_HEAP_TYPE heap{};
 	if (!failure && !HeapAllowsCopy(source.resource.Get(), heap))
 		failure = "unsupported_heap";
-	if (!failure && heap != D3D12_HEAP_TYPE_UPLOAD && heap != D3D12_HEAP_TYPE_GPU_UPLOAD &&
-		!recording.TryState(id, source.resource.Get(), source.subresource, source.state))
-		failure = "source_state_unobserved";
-	if (!failure && heap == D3D12_HEAP_TYPE_DEFAULT && source.state == D3D12_RESOURCE_STATE_COMMON)
-		failure = "source_uses_implicit_promotion";
-	if (!failure && (heap == D3D12_HEAP_TYPE_UPLOAD || heap == D3D12_HEAP_TYPE_GPU_UPLOAD))
-		source.state = D3D12_RESOURCE_STATE_GENERIC_READ;
+	if (!failure) {
+		cpuUpload = source.sampleFormat == DXGI_FORMAT_UNKNOWN &&
+			(heap == D3D12_HEAP_TYPE_UPLOAD || heap == D3D12_HEAP_TYPE_GPU_UPLOAD);
+		if (!cpuUpload) {
+			if (!recording.IsFresh(id))
+				failure = "recording_state_unavailable";
+			else if (!allowed || target->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+				failure = "copy_forbidden_in_recording";
+			else if (!recording.TryState(id, source.resource.Get(), source.subresource, source.state))
+				failure = "source_state_unobserved";
+			else if (source.state == D3D12_RESOURCE_STATE_COMMON)
+				failure = "source_uses_implicit_promotion";
+		}
+	}
 	{
 		std::lock_guard lock(liveLock);
 		if (id != job.id || LiveCaptureId.load(std::memory_order_relaxed) != id)
@@ -370,7 +490,8 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 	list = target;
 	request = id;
 	after = selector.after;
-	if (selector.before && !RecordLiveCopy(list, source, {id, ReadPhase::Before})) {
+	if (selector.before && !(cpuUpload ? PublishMappedUpload({id, ReadPhase::Before}, source) :
+		RecordLiveCopy(list, source, {id, ReadPhase::Before}))) {
 		LiveFail(id, "could_not_record_before_copy");
 		after = false;
 	}
@@ -378,15 +499,15 @@ LiveCall::LiveCall(ID3D12GraphicsCommandList *target, const DX12SimulateContext 
 
 LiveCall::~LiveCall()
 {
-	if (after && LiveWantsResult(request) && !RecordLiveCopy(list, source, {request, ReadPhase::After}))
+	if (after && LiveWantsResult(request) && !(cpuUpload ? PublishMappedUpload({request, ReadPhase::After}, source) :
+		RecordLiveCopy(list, source, {request, ReadPhase::After})))
 		LiveFail(request, "could_not_record_after_copy");
 }
 
 std::string LiveArm(const LiveSelector &selector)
 {
-	if (!DX12StageGates::CompleteLogical() &&
-		selector.binding != Binding::Ib && selector.binding != Binding::Vb)
-		return Error("This binding requires descriptor tracking. IB and VB capture are available.");
+	if (IsTextureBinding(selector.binding) && !DX12StageGates::CanCaptureDescriptorViews())
+		return Error("Texture slots require descriptor views recorded from device startup.");
 	std::lock_guard lock(liveLock);
 	if (InFlight())
 		return Error("A live GPU capture is already in flight.");
@@ -524,21 +645,41 @@ bool LiveWantsResult(UINT64 id)
 
 void LivePublish(LiveCopy copy, const void *data, size_t size, DXGI_FORMAT format, UINT width, UINT height, UINT rowPitch)
 {
+	Binding binding;
+	{
+		std::lock_guard lock(liveLock);
+		if (copy.id != job.id || !InFlight())
+			return;
+		binding = job.selector.binding;
+	}
 	UINT64 hash = 0;
-	if (format != DXGI_FORMAT_UNKNOWN) {
+	DirectX::Blob dds;
+	if (format != DXGI_FORMAT_UNKNOWN && binding == Binding::Texture) {
 		static thread_local DHashWorker worker;
 		if (!worker.Calculate(data, format, width, height, rowPitch, hash)) {
 			LiveFail(copy.id, "dhash_sampling_failed");
 			return;
 		}
+	} else if (format != DXGI_FORMAT_UNKNOWN) {
+		const DirectX::Image image{width, height, format, rowPitch, size,
+			const_cast<uint8_t *>(static_cast<const uint8_t *>(data))};
+		if (FAILED(DirectX::SaveToDDSMemory(image, DirectX::DDS_FLAGS_NONE, dds))) {
+			LiveFail(copy.id, "dds_encoding_failed");
+			return;
+		}
+		data = dds.GetBufferPointer();
+		size = dds.GetBufferSize();
 	}
 	std::lock_guard lock(liveLock);
 	if (copy.id != job.id || !InFlight())
 		return;
-	if (format == DXGI_FORMAT_UNKNOWN)
-		job.bytes[static_cast<unsigned>(copy.phase)].assign(static_cast<const char *>(data), size);
-	else
+	job.width = width;
+	job.height = height;
+	job.textureFormat = format;
+	if (binding == Binding::Texture && format != DXGI_FORMAT_UNKNOWN)
 		job.dhash = Hex(hash);
+	else
+		job.bytes[static_cast<unsigned>(copy.phase)].assign(static_cast<const char *>(data), size);
 	job.published |= 1u << static_cast<unsigned>(copy.phase);
 	const unsigned expected = (job.selector.before ? 1u : 0u) | (job.selector.after ? 2u : 0u);
 	if ((job.published & expected) == expected) {

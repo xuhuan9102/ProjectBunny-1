@@ -358,6 +358,7 @@ uint32_t DX12HashIaBufferContentView(
 bool DX12CacheBufferContent(ID3D12Resource *resource, const void *data, size_t dataSize);
 bool DX12CacheBufferContentRange(
 	ID3D12Resource *resource, UINT64 resourceOffset, const void *data, size_t dataSize);
+bool DX12SnapshotMappedBytes(std::vector<uint8_t> &snapshot, const void *data, size_t bytes);
 bool DX12CopyBufferContentRange(
 	ID3D12Resource *dstResource,
 	UINT64 dstOffset,
@@ -571,6 +572,7 @@ std::vector<uint8_t> DX12CopyOriginalShaderBytecode(const char *stage, UINT64 ha
 bool DX12GetPsoShaderSummary(UINT64 psoIndex, DX12PsoShaderSummary *summary);
 bool DX12GetPsoInputLayout(UINT64 psoIndex, DX12PsoInputLayoutInfo *layout);
 void DX12DumpFrameAnalysis(UINT64 session);
+bool DX12QueueCpuFrameAnalysisExport(UINT64 session, UINT64 ledger);
 void DX12RequestShaderDump();
 bool DX12ShaderDumpIsCaptureRequested();
 void DX12ShaderDumpBeginCapture();

@@ -459,7 +459,7 @@ static void AppendDescriptorHistoryLocked(DescriptorHeapRecord &heap, UINT slot,
 {
 	if (!EnsureDescriptorHeapHistoryLocked(&heap) || slot >= heap.slotHistory.size())
 		return;
-	const bool covered = record && (record->kindId != DescriptorKind::CBV_ID || DX12StageGates::CompleteLogical());
+	const bool covered = record && (record->kindId != DescriptorKind::CBV_ID || DX12StageGates::CanCaptureAllDescriptors());
 	auto historical = covered ? *record : DescriptorRecord{};
 	// History holds the same weak resource identities as the live slot.
 	historical.ownsResource = false;
@@ -1629,7 +1629,7 @@ void DX12PrimeDescriptorHistoryForHunting()
 					if (slot < heap.slotHistory.size() && !heap.slotHistory[slot].empty())
 						continue;
 					const DescriptorRecord *record = DescriptorHeapSlot(&heap, slot);
-					if (!record || (record->kindId == DescriptorKind::CBV_ID && !DX12StageGates::CompleteLogical()))
+					if (!record || (record->kindId == DescriptorKind::CBV_ID && !DX12StageGates::CanCaptureAllDescriptors()))
 						continue;
 					AppendDescriptorHistoryLocked(heap, slot, record, gDescriptorHistoryFirstEpoch);
 					primed++;

@@ -691,15 +691,19 @@ bool DX12CacheBufferContentRange(
 				static_cast<const uint8_t*>(data) + srcOffset, copySize);
 			changed.push_back(update);
 		}
+		const bool unchanged = hadEntry && changed.empty() && requiredSize <= found->second.dataSize;
 		ReleaseSRWLockShared(&gBufferContentLock);
+		if (unchanged)
+			return true;
 
 		AcquireSRWLockExclusive(&gBufferContentLock);
-		CachedBufferContent &entry = gBufferContentByResource[resource];
-		if (hadEntry && (entry.gpuVaBase != gpuVaBase ||
-			entry.generation != observedGeneration)) {
+		auto current = gBufferContentByResource.find(resource);
+		const bool sameBuffer = current != gBufferContentByResource.end() && current->second.gpuVaBase == gpuVaBase;
+		if (hadEntry != sameBuffer || (sameBuffer && current->second.generation != observedGeneration)) {
 			ReleaseSRWLockExclusive(&gBufferContentLock);
 			continue;
 		}
+		CachedBufferContent &entry = gBufferContentByResource[resource];
 		if (entry.gpuVaBase != gpuVaBase) {
 			entry = CachedBufferContent();
 			entry.gpuVaBase = gpuVaBase;

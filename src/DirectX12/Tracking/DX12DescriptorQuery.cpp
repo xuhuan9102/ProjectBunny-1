@@ -163,6 +163,16 @@ static void FillDescriptorSummary(
 	} else if (record.kindId == DescriptorKind::UAV_ID && record.hasDesc) {
 		summary->viewFormat = static_cast<UINT>(record.uav.Format);
 		summary->viewDimension = static_cast<UINT>(record.uav.ViewDimension);
+		if (record.uav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D) {
+			summary->textureMipSlice = record.uav.Texture2D.MipSlice;
+			summary->texturePlaneSlice = record.uav.Texture2D.PlaneSlice;
+			summary->textureArraySize = 1;
+		} else if (record.uav.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY) {
+			summary->textureMipSlice = record.uav.Texture2DArray.MipSlice;
+			summary->texturePlaneSlice = record.uav.Texture2DArray.PlaneSlice;
+			summary->textureFirstArraySlice = record.uav.Texture2DArray.FirstArraySlice;
+			summary->textureArraySize = record.uav.Texture2DArray.ArraySize;
+		}
 		if (record.uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
 			summary->firstElement = record.uav.Buffer.FirstElement;
 			summary->numElements = record.uav.Buffer.NumElements;
@@ -315,7 +325,7 @@ static void BuildResourceMetadataSnapshot(
 	std::vector<DX12PsoRootSummary> *psoRoots,
 	std::vector<DX12DescriptorHeapSummary> *descriptorHeaps)
 {
-	if (descriptors && !DX12StageGates::CompleteLogical()) {
+	if (descriptors && !DX12StageGates::CanReadDescriptorRecords()) {
 		descriptors->clear();
 		descriptors = nullptr;
 	}
@@ -608,9 +618,9 @@ bool DX12FindDescriptorSummaryByCpuHandle(
 bool DX12FindDescriptorSummaryByCpuHandleLight(
 	SIZE_T cpuHandle, DX12DescriptorSummary *summary)
 {
-	if (!cpuHandle || !summary || !DX12StageGates::CompleteLogicalViews())
+	if (!cpuHandle || !summary || !DX12StageGates::CanReadDescriptorViewRecords())
 		return false;
-	const bool includeCbvs = DX12StageGates::CompleteLogical();
+	const bool includeCbvs = DX12StageGates::CanReadDescriptorRecords();
 
 	// Try heap slot via ShadowUtils first (per-heap lock, no global contention)
 	DescriptorRecord shadowRecord;
@@ -794,9 +804,9 @@ void DX12FindDescriptorSummariesByCpuHandle(
 		return;
 
 	memset(found, 0, count * sizeof(uint8_t));
-	if (!DX12StageGates::CompleteLogicalViews())
+	if (!DX12StageGates::CanReadDescriptorViewRecords())
 		return;
-	const bool includeCbvs = DX12StageGates::CompleteLogical();
+	const bool includeCbvs = DX12StageGates::CanReadDescriptorRecords();
 	AcquireSRWLockShared(&gDescriptorLock);
 	for (size_t i = 0; i < count; ++i) {
 		summaries[i] = DX12DescriptorSummary();
@@ -822,9 +832,9 @@ void DX12FindDescriptorSummariesByHeapSlot(
 		return;
 
 	memset(found, 0, count * sizeof(uint8_t));
-	if (!DX12StageGates::CompleteLogicalViews())
+	if (!DX12StageGates::CanReadDescriptorViewRecords())
 		return;
-	const bool includeCbvs = DX12StageGates::CompleteLogical();
+	const bool includeCbvs = DX12StageGates::CanReadDescriptorRecords();
 	AcquireSRWLockShared(&gDescriptorLock);
 	std::unordered_map<ID3D12DescriptorHeap*, size_t>::const_iterator heapIt =
 		gDescriptorHeapByPtr.find(heap);

@@ -3,8 +3,75 @@
 // Frame-analysis runtime state (capture, marking, selection).
 // Split out of Core/DX12CommandState.h; include that umbrella header from existing code.
 #include "../DX12Diagnostics.h"
+#include "../Models/DX12BindingModels.h"
+#include "../Models/DX12PsoModels.h"
+#include <array>
+#include <cstring>
+#include <iterator>
+#include <new>
+#include <unordered_map>
+#include <wrl/client.h>
 
 struct DX12CommandBufferReadback;
+
+struct DX12FrameUpload
+{
+	const void *commandList = nullptr;
+	const void *source = nullptr;
+	const void *destination = nullptr;
+	UINT64 sourceOffset = 0;
+	UINT64 destinationOffset = 0;
+	UINT64 destinationGpuVa = 0;
+	UINT subresource = 0;
+	D3D12_RESOURCE_DESC surface{};
+	UINT rows = 0;
+	UINT rowPitch = 0;
+	UINT rowBytes = 0;
+	std::vector<uint8_t> bytes;
+};
+
+struct DX12FrameUploadSource
+{
+	UINT64 offset = 0;
+	std::vector<uint8_t> bytes;
+};
+
+struct DX12CpuFrameRoot
+{
+	UINT64 address = 0;
+	UINT slot = 0;
+	D3D12_ROOT_PARAMETER_TYPE type{};
+};
+
+struct DX12CpuFrameCall
+{
+	UINT64 serial = 0;
+	UINT64 resourceIdentityLimit = 0;
+	ID3D12GraphicsCommandList *list = nullptr;
+	ID3D12CommandQueue *submittedQueue = nullptr;
+	ID3D12PipelineState *pipeline = nullptr;
+	ID3D12RootSignature *rootSignature = nullptr;
+	DX12PsoShaderInfo shaderInfo;
+	D3D12_DRAW_INDEXED_ARGUMENTS draw{};
+	D3D12_DISPATCH_ARGUMENTS dispatch{};
+	D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+	std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vb{};
+	std::vector<DX12CpuFrameRoot> roots;
+	std::vector<RootConstantsState> inlineConstants;
+	D3D12_INDEX_BUFFER_VIEW ib{};
+	UINT64 huntDrawHash = 0;
+	UINT32 browseIbHash = 0;
+	bool indexed = false;
+	bool compute = false;
+};
+
+using DX12CpuSubmissionQueues = std::unordered_map<ID3D12CommandQueue *, Microsoft::WRL::ComPtr<ID3D12CommandQueue>>;
+
+struct DX12RecordedCpuFrame
+{
+	std::vector<DX12CpuFrameCall> calls;
+	DX12CpuSubmissionQueues queues;
+};
 
 class DX12FrameAnalysisState
 {
@@ -24,10 +91,27 @@ public:
 	inline static UINT64 commandDumpNumber = 0;
 	inline static std::vector<std::shared_ptr<DX12CommandBufferReadback>> commandReadbacks;
 	inline static UINT64 commandReadbackBytes = 0;
+	enum class Mode { Bindings, Uploads, DrawMetadata };
+	inline static Mode mode = Mode::Bindings;
+	inline static std::atomic<const void *> uploadTarget{nullptr};
+	inline static std::vector<DX12FrameUpload> uploads;
+	inline static std::unordered_map<const void *, std::vector<DX12FrameUploadSource>> uploadSources;
+	inline static UINT64 uploadSourceBytes = 0;
+	inline static UINT64 uploadBytes = 0;
+	inline static UINT64 skippedUploads = 0;
+	inline static std::unordered_map<ID3D12GraphicsCommandList *, std::vector<DX12CpuFrameCall>> cpuRecordings;
+	inline static std::vector<DX12CpuFrameCall> cpuSubmittedCalls;
+	inline static DX12CpuSubmissionQueues cpuSubmissionQueues;
+	inline static UINT64 cpuCallSerial = 0;
+	inline static UINT cpuEmptyPresents = 0;
+	static constexpr UINT64 UploadBudget = 256ull << 20;
 	inline static constexpr UINT CaptureFramesPerDump = 1;
 	static constexpr LONG FLAG_ACTIVE = 1 << 0;
 	static constexpr LONG FLAG_CAPTURE_REQUESTED = 1 << 1;
 	static constexpr LONG FLAG_CAPTURING = 1 << 2;
+	static constexpr LONG FLAG_CPU_ONLY = 1 << 3;
+	static constexpr LONG FLAG_UPLOADS = 1 << 4;
+	static constexpr LONG FLAG_EXPORTING = 1 << 5;
 
 	static void PublishFastStateLocked()
 	{
@@ -38,6 +122,12 @@ public:
 			flags |= FLAG_CAPTURE_REQUESTED;
 		if (capturing)
 			flags |= FLAG_CAPTURING;
+		if (active && mode != Mode::Bindings)
+			flags |= FLAG_CPU_ONLY;
+		if (capturing && mode != Mode::DrawMetadata)
+			flags |= FLAG_UPLOADS;
+		if (dumpPending && mode != Mode::Bindings)
+			flags |= FLAG_EXPORTING;
 		fastCapturingSession.store(capturing ? captureId : 0, std::memory_order_release);
 		fastStateFlags.store(flags, std::memory_order_release);
 	}
@@ -52,7 +142,7 @@ public:
 		return fastCapturingSession.load(std::memory_order_acquire);
 	}
 
-	static bool Begin()
+	static bool Begin(Mode captureMode = Mode::Bindings, const void *target = nullptr)
 	{
 		wchar_t modulePath[MAX_PATH];
 		wchar_t subdir[MAX_PATH];
@@ -68,18 +158,18 @@ public:
 			return false;
 		wcsftime(subdir, ARRAYSIZE(subdir), L"FrameAnalysis-%Y-%m-%d-%H%M%S", &localTime);
 		PathAppendW(modulePath, subdir);
-		return BeginAtDirectory(modulePath);
+		return BeginAtDirectory(modulePath, captureMode, target);
 	}
 
 #ifdef PROJECTBUNNY_DX12_AUDIT
-	static bool BeginAtDirectoryForAudit(const wchar_t *directory)
+	static bool BeginAtDirectoryForAudit(const wchar_t *directory, Mode captureMode = Mode::Bindings, const void *target = nullptr)
 	{
-		return BeginAtDirectory(directory);
+		return BeginAtDirectory(directory, captureMode, target);
 	}
 #endif
 
 private:
-	static bool BeginAtDirectory(const wchar_t *modulePath)
+	static bool BeginAtDirectory(const wchar_t *modulePath, Mode captureMode, const void *target)
 	{
 		if (!CreateDirectoryW(modulePath, nullptr)) {
 			DWORD error = GetLastError();
@@ -88,6 +178,7 @@ private:
 			return false;
 		}
 
+		DX12CpuSubmissionQueues previousQueues;
 		AcquireSRWLockExclusive(&lock);
 		CloseLogLocked();
 		wcsncpy_s(path, modulePath, _TRUNCATE);
@@ -96,6 +187,17 @@ private:
 		commandDumpNumber = 0;
 		commandReadbacks.clear();
 		commandReadbackBytes = 0;
+		mode = captureMode;
+		cpuRecordings.clear();
+		cpuSubmittedCalls.clear();
+		previousQueues.swap(cpuSubmissionQueues);
+		cpuCallSerial = 0;
+		cpuEmptyPresents = 0;
+		uploadTarget.store(target, std::memory_order_relaxed);
+		uploads.clear();
+		uploadSources.clear();
+		uploadSourceBytes = 0;
+		uploadBytes = skippedUploads = 0;
 		active = true;
 		captureRequested = false;
 		capturing = false;
@@ -111,12 +213,19 @@ private:
 public:
 	static void End(UINT64 session = 0)
 	{
+		DX12CpuSubmissionQueues previousQueues;
 		AcquireSRWLockExclusive(&lock);
 		if (session && session != captureId) {
 			ReleaseSRWLockExclusive(&lock);
 			return;
 		}
 		commandReadbacks.clear();
+		cpuRecordings.clear();
+		cpuSubmittedCalls.clear();
+		previousQueues.swap(cpuSubmissionQueues);
+		uploads.clear();
+		uploadSources.clear();
+		uploadSourceBytes = 0;
 		active = false;
 		captureRequested = false;
 		capturing = false;
@@ -209,6 +318,189 @@ public:
 		return (GetFastFlags() & FLAG_CAPTURING) != 0;
 	}
 
+	static bool IsCpuOnly() { return (GetFastFlags() & FLAG_CPU_ONLY) != 0; }
+	static bool CapturesCpuFrame() { return (GetFastFlags() & (FLAG_CAPTURING | FLAG_CPU_ONLY)) == (FLAG_CAPTURING | FLAG_CPU_ONLY); }
+	static bool WaitForCpuDraws(UINT64 session)
+	{
+		AcquireSRWLockExclusive(&lock);
+		const bool wait = session == captureId && cpuSubmittedCalls.empty() && ++cpuEmptyPresents < 8;
+		ReleaseSRWLockExclusive(&lock);
+		return wait;
+	}
+	static void RecordCpuCall(UINT64 session, DX12CpuFrameCall call)
+	{
+		AcquireSRWLockExclusive(&lock);
+		if (capturing && mode != Mode::Bindings && session == captureId && cpuCallSerial < 8192) {
+			call.serial = ++cpuCallSerial;
+			try { cpuRecordings[call.list].push_back(std::move(call)); }
+			catch (const std::bad_alloc &) {}
+		}
+		ReleaseSRWLockExclusive(&lock);
+	}
+	static void ResetCpuRecording(ID3D12GraphicsCommandList *list)
+	{
+		AcquireSRWLockExclusive(&lock);
+		cpuRecordings.erase(list);
+		ReleaseSRWLockExclusive(&lock);
+	}
+	static void RetainCpuSubmissionQueue(ID3D12CommandQueue *queue)
+	{
+		if (!queue || !CapturesCpuFrame() || !CapturesUploads() || !MatchesUploadTarget(nullptr))
+			return;
+		const UINT64 session = CapturingSessionFast();
+		AcquireSRWLockShared(&lock);
+		const bool retained = cpuSubmissionQueues.contains(queue);
+		ReleaseSRWLockShared(&lock);
+		if (retained || !session || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+			return;
+		Microsoft::WRL::ComPtr<ID3D12CommandQueue> reference(queue);
+		AcquireSRWLockExclusive(&lock);
+		if (capturing && captureId == session && mode == Mode::Uploads) {
+			try { cpuSubmissionQueues.try_emplace(queue, std::move(reference)); }
+			catch (const std::bad_alloc &) {}
+		}
+		ReleaseSRWLockExclusive(&lock);
+	}
+	static void SubmitCpuRecording(ID3D12GraphicsCommandList *list, ID3D12CommandQueue *queue)
+	{
+		AcquireSRWLockExclusive(&lock);
+		if (capturing && mode != Mode::Bindings) {
+			if (auto found = cpuRecordings.find(list); found != cpuRecordings.end()) {
+				for (auto &call : found->second)
+					call.submittedQueue = queue;
+				try {
+					cpuSubmittedCalls.insert(cpuSubmittedCalls.end(), std::make_move_iterator(found->second.begin()),
+						std::make_move_iterator(found->second.end()));
+				} catch (const std::bad_alloc &) {}
+				cpuRecordings.erase(found);
+			}
+		}
+		ReleaseSRWLockExclusive(&lock);
+	}
+	static DX12RecordedCpuFrame TakeCpuFrame(UINT64 session)
+	{
+		DX12RecordedCpuFrame result;
+		AcquireSRWLockExclusive(&lock);
+		if (dumpPending && captureId == session) {
+			result.calls.swap(cpuSubmittedCalls);
+			result.queues.swap(cpuSubmissionQueues);
+		}
+		ReleaseSRWLockExclusive(&lock);
+		return result;
+	}
+	static bool IsExportingCpuFrame() { return (GetFastFlags() & FLAG_EXPORTING) != 0; }
+	static bool CapturesUploads() { return (GetFastFlags() & FLAG_UPLOADS) != 0; }
+	static bool MatchesUploadTarget(const void *resource)
+	{
+		const auto *target = uploadTarget.load(std::memory_order_relaxed);
+		return !target || target == resource;
+	}
+
+	static void ForgetUploadSource(const void *resource)
+	{
+		if (!CapturesUploads())
+			return;
+		AcquireSRWLockExclusive(&lock);
+		if (auto found = uploadSources.find(resource); found != uploadSources.end()) {
+			for (const auto &source : found->second)
+				uploadSourceBytes -= source.bytes.size();
+			uploadSources.erase(found);
+		}
+		ReleaseSRWLockExclusive(&lock);
+	}
+
+	static void RememberUploadSource(UINT64 session, const void *resource, UINT64 offset, std::vector<uint8_t> bytes)
+	{
+		AcquireSRWLockExclusive(&lock);
+		if (capturing && mode != Mode::DrawMetadata && session == captureId) {
+			try {
+				auto &sources = uploadSources[resource];
+				const UINT64 end = offset + bytes.size();
+				std::erase_if(sources, [&](const DX12FrameUploadSource &source) {
+					if (source.offset >= end || source.offset + source.bytes.size() <= offset)
+						return false;
+					uploadSourceBytes -= source.bytes.size();
+					return true;
+				});
+				if (bytes.size() <= UploadBudget - uploadSourceBytes) {
+					sources.push_back({offset, std::move(bytes)});
+					uploadSourceBytes += sources.back().bytes.size();
+				}
+			} catch (const std::bad_alloc &) {
+				// A missing source becomes a skipped upload, never a driver read.
+			}
+		}
+		ReleaseSRWLockExclusive(&lock);
+	}
+
+	static bool ReadUploadSource(UINT64 session, const void *resource, UINT64 offset, std::vector<uint8_t> &bytes)
+	{
+		bool copied = false;
+		AcquireSRWLockShared(&lock);
+		if (capturing && session == captureId) {
+			if (auto found = uploadSources.find(resource); found != uploadSources.end()) {
+				for (const auto &source : found->second) {
+					if (offset < source.offset || offset - source.offset > source.bytes.size() ||
+						bytes.size() > source.bytes.size() - (offset - source.offset))
+						continue;
+					memcpy(bytes.data(), source.bytes.data() + (offset - source.offset), bytes.size());
+					copied = true;
+					break;
+				}
+			}
+		}
+		ReleaseSRWLockShared(&lock);
+		return copied;
+	}
+
+	static UINT64 ReserveUpload(const void *target, UINT64 bytes)
+	{
+		AcquireSRWLockExclusive(&lock);
+		UINT64 session = 0;
+		if (capturing && mode != Mode::DrawMetadata && MatchesUploadTarget(target)) {
+			if (bytes && bytes <= UploadBudget - uploadBytes && uploads.size() < 8192) {
+				uploadBytes += bytes;
+				session = captureId;
+			} else {
+				++skippedUploads;
+			}
+		}
+		ReleaseSRWLockExclusive(&lock);
+		return session;
+	}
+
+	static void FinishUpload(UINT64 session, UINT64 reserved, DX12FrameUpload upload)
+	{
+		AcquireSRWLockExclusive(&lock);
+		if (capturing && session == captureId) {
+			if (upload.bytes.empty()) {
+				uploadBytes -= reserved;
+				++skippedUploads;
+			} else {
+				try {
+					uploads.push_back(std::move(upload));
+				} catch (const std::bad_alloc &) {
+					uploadBytes -= reserved;
+					++skippedUploads;
+				}
+			}
+		}
+		ReleaseSRWLockExclusive(&lock);
+	}
+
+	static std::vector<DX12FrameUpload> TakeUploads(UINT64 session, UINT64 &skipped)
+	{
+		std::vector<DX12FrameUpload> result;
+		skipped = 0;
+		AcquireSRWLockExclusive(&lock);
+		if (dumpPending && captureId == session) {
+			result.swap(uploads);
+			skipped = skippedUploads;
+		}
+		ReleaseSRWLockExclusive(&lock);
+		return result;
+	}
+
 	// A draw must not be forwarded past the interpreter while a capture is
 	// either running or already requested but not yet started. Both bits come
 	// from the same published word, so testing them together is one load
@@ -292,6 +584,8 @@ public:
 			DX12_LOG_TEXT("Error opening frame analysis log: %S\n", filename);
 			return false;
 		}
+		if (mode != Mode::Bindings)
+			setvbuf(log, nullptr, _IOFBF, 64 * 1024);
 
 		fprintf(log,
 			"{\"index\":0,\"func\":\"Header\",\"schema\":\"dx12-fa-log/3\",\"present_count_at_start\":%ld}\n",
@@ -317,7 +611,8 @@ public:
 
 		fprintf(log, "{\"index\":%llu,%s}\n", ++lineNo,
 			fields ? fields : "\"func\":\"Unknown\"");
-		fflush(log);
+		if (mode == Mode::Bindings)
+			fflush(log);
 		ReleaseSRWLockExclusive(&lock);
 	}
 };

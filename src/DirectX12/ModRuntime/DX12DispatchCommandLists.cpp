@@ -379,7 +379,7 @@ void DX12RunDispatchCommands(const DX12DispatchCommandPlan &plan, ID3D12Graphics
 			break;
 		}
 		case Kind::DumpResource:
-			if (DX12FrameAnalysisState::IsCapturing()) {
+			if (DX12FrameAnalysisState::IsCapturing() && !DX12FrameAnalysisState::IsCpuOnly()) {
 				auto &executor = recording.Executor(vm.call);
 				DX12DumpNamedResource(executor.mDevice, list, executor.mComputeSession.get(), plan.generation, action);
 			}

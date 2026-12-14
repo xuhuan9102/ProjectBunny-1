@@ -2103,6 +2103,101 @@ void TestHuntingActiveIaBuffers(ID3D12Device *device)
 	DX12HuntOnPresent();
 	Require(overlayHas(L"IB:1/80"), "refresh lists both simultaneous views with all of their ranges");
 
+	const auto fixture = CreateAuditFixtureDirectory(L"bunny-ia-capture-", "create an IA capture fixture");
+	const auto captureFrame = [&](const std::filesystem::path &dir, DX12CpuFrameCall call, bool metadata,
+		ID3D12CommandQueue *submittedQueue = nullptr, bool retainQueue = false) {
+		const auto mode = metadata ? DX12FrameAnalysisState::Mode::DrawMetadata : DX12FrameAnalysisState::Mode::Uploads;
+		Require(DX12FrameAnalysisState::BeginAtDirectoryForAudit(dir.c_str(), mode), "open an IA frame capture");
+		DX12FrameAnalysisState::RequestCapture();
+		DX12FrameAnalysisState::BeginCapture();
+		const UINT64 capture = DX12FrameAnalysisState::CapturingSessionFast();
+		DX12FrameAnalysisState::RecordCpuCall(capture, std::move(call));
+		if (retainQueue)
+			DX12FrameAnalysisState::RetainCpuSubmissionQueue(submittedQueue);
+		DX12FrameAnalysisState::SubmitCpuRecording(list.Get(), submittedQueue);
+		Require(capture && DX12FrameAnalysisState::EndCapture(capture) == capture, "complete the CPU-only frame");
+		const auto dump = DX12ResourceDump::DumpCpuFrame(dir.c_str(), capture, metadata);
+		DX12FrameAnalysisState::End(capture);
+		Require(dump.ok && dump.capturedCalls == 1, "export the recorded draw");
+		std::ifstream manifest(dir / L"log.jsonl");
+		return std::string(std::istreambuf_iterator<char>(manifest), {});
+	};
+	DX12CpuFrameCall call;
+	call.list = list.Get();
+	call.indexed = true;
+	call.topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+	call.draw = {3, 1, 0, 0, 0};
+	call.ib = state->ia.indexBuffer;
+	call.vb[0] = state->ia.vertexBuffers[0];
+	const auto metadata = captureFrame(fixture / L"metadata", call, true);
+	Require(metadata.find("\"role\":\"IB\"") != std::string::npos && metadata.find("\"role\":\"VB\"") != std::string::npos,
+		"CPU-only F8 records the index and vertex bindings of an indexed draw");
+	const auto captureQueue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	constexpr std::array<uint16_t, 6> expectedIndices{0, 1, 2, 2, 1, 3};
+	const auto upload = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(expectedIndices));
+	const auto resident = Buffer(device, D3D12_HEAP_TYPE_DEFAULT, sizeof(expectedIndices));
+	void *mapped = nullptr;
+	Check(upload->Map(0, nullptr, &mapped));
+	memcpy(mapped, expectedIndices.data(), sizeof(expectedIndices));
+	upload->Unmap(0, nullptr);
+	List copy(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	copy.list->CopyBufferRegion(resident.Get(), 0, upload.Get(), 0, sizeof(expectedIndices));
+	Check(copy.list->Close());
+	ID3D12CommandList *lists[] = {copy.list.Get()};
+	captureQueue->ExecuteCommandLists(1, lists);
+	Drain(device, captureQueue.Get());
+	const auto residentDesc = resident->GetDesc();
+	D3D12_HEAP_PROPERTIES defaultHeap{};
+	defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	RecordResource(resident.Get(), &residentDesc, &defaultHeap, nullptr, D3D12_RESOURCE_STATE_COMMON);
+	call.resourceIdentityLimit = gResourceIdentityGeneration.load(std::memory_order_relaxed);
+	call.ib = {resident->GetGPUVirtualAddress(), sizeof(expectedIndices), DXGI_FORMAT_R16_UINT};
+	call.vb[0] = {};
+	call.roots.push_back({resident->GetGPUVirtualAddress(), 0, D3D12_ROOT_PARAMETER_TYPE_CBV});
+	call.roots.push_back({resident->GetGPUVirtualAddress(), 1, D3D12_ROOT_PARAMETER_TYPE_SRV});
+	call.roots.push_back({resident->GetGPUVirtualAddress(), 2, D3D12_ROOT_PARAMETER_TYPE_UAV});
+	RootConstantsState inlineWords;
+	inlineWords.valid = true;
+	inlineWords.rootParameterIndex = 3;
+	inlineWords.maxSet = 3;
+	inlineWords.values[0] = 17;
+	inlineWords.values[2] = 29;
+	inlineWords.valueValid[0] = inlineWords.valueValid[2] = true;
+	call.inlineConstants.push_back(inlineWords);
+	ComPtr<ID3D12CommandQueue> oldQueue;
+	oldQueue.Attach(DX12CommandQueueState::Acquire());
+	const auto unrelated = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	DX12CommandQueueState::Set(unrelated.Get());
+	const auto wrongQueue = captureFrame(fixture / L"unverified-queue", call, false, unrelated.Get());
+	Require(wrongQueue.find("ia_submission_queue_unavailable") != std::string::npos,
+		"F8 retains metadata when it cannot reuse the drawing queue for an IA copy");
+	const auto uploads = fixture / L"uploads";
+	const auto exported = captureFrame(uploads, call, false, captureQueue.Get(), true);
+	DX12CommandQueueState::Set(oldQueue.Get());
+	bool sawIndices = false;
+	for (const auto &entry : std::filesystem::directory_iterator(uploads)) {
+		if (entry.path().extension() != L".buf")
+			continue;
+		std::ifstream bytes(entry.path(), std::ios::binary);
+		std::array<uint16_t, expectedIndices.size()> result{};
+		bytes.read(reinterpret_cast<char *>(result.data()), sizeof(result));
+		sawIndices |= bytes.good() && result == expectedIndices;
+	}
+	Require(sawIndices && exported.find("ia_gpu_readback") != std::string::npos,
+		"CPU-only F8 reads the original native index bytes from a resident buffer that lacks a CPU snapshot");
+	Require(exported.find("\"words\":[17,null,29]") != std::string::npos,
+		"F8 records initialized inline root words and distinguishes unwritten slots");
+	for (const auto *kind : {"CBV", "SRV", "UAV"}) {
+		const auto matching = exported.find(std::string("\"kind\":\"") + kind + "\"");
+		Require(matching != std::string::npos, "CPU-only F8 lists each root buffer");
+		const auto endOfRow = exported.find('\n', matching);
+		const auto row = exported.substr(matching, endOfRow == std::string::npos ? endOfRow : endOfRow - matching);
+		Require(row.find(".buf\"") != std::string::npos && row.find("\"status\":\"dumped\"") != std::string::npos,
+			"CPU-only F8 associates each root CBV, SRV and UAV with actual bytes");
+	}
+	std::filesystem::remove_all(fixture);
+
+	DX12HuntResetSelection();
 	DX12HuntUnregisterCommandList(list.Get());
 	DX12CommandListRuntime::Unregister(list.Get());
 	DX12HuntApplyConfiguration(2u);

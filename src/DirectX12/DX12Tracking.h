@@ -31,6 +31,11 @@ D3D12_RESOURCE_DESC ResourceDescFromDesc1(const D3D12_RESOURCE_DESC1 *desc);
 ID3D12Resource *CanonicalResource(ID3D12Resource *resource);
 void RegisterCpuMappableResource(ID3D12Resource *resource);
 void UnregisterCpuMappableResource(ID3D12Resource *resource, ID3D12Resource *canonical);
+void DX12CaptureBufferUpload(ID3D12GraphicsCommandList *list, ID3D12Resource *dst, UINT64 dstOffset,
+	ID3D12Resource *src, UINT64 srcOffset, UINT64 bytes, const void *caller, bool readbackAllowed);
+void DX12CaptureTextureUpload(ID3D12GraphicsCommandList *list, const D3D12_TEXTURE_COPY_LOCATION &dst,
+	UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION &src, const D3D12_BOX *box,
+	const void *caller, bool readbackAllowed);
 void RecordResource(
 	ID3D12Resource *resource,
 	const D3D12_RESOURCE_DESC *desc,

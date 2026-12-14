@@ -9,9 +9,10 @@ struct DX12TextureView;
 class DX12FrameAnalysis
 {
 public:
-	static bool Begin()
+	static bool Begin(DX12FrameAnalysisState::Mode mode = DX12FrameAnalysisState::Mode::Bindings,
+		const void *uploadTarget = nullptr)
 	{
-		return DX12FrameAnalysisState::Begin();
+		return DX12FrameAnalysisState::Begin(mode, uploadTarget);
 	}
 
 	static void End(UINT64 session = 0)
@@ -222,7 +223,7 @@ class DX12ResourceTrackingPolicyUtils
 public:
 	static bool NeedsFrameDumpTracking()
 	{
-		return DX12FrameAnalysisState::IsActive();
+		return DX12FrameAnalysisState::IsActive() && !DX12FrameAnalysisState::IsCpuOnly();
 	}
 
 	static bool NeedsShaderDumpTracking()

@@ -179,6 +179,10 @@ public:
 	bool hasSrvDesc = false;
 	UINT viewFormat = 0;
 	UINT viewDimension = 0;
+	UINT textureMipSlice = 0;
+	UINT texturePlaneSlice = 0;
+	UINT textureFirstArraySlice = 0;
+	UINT textureArraySize = 0;
 	UINT cbvSize = 0;
 	UINT64 firstElement = 0;
 	UINT numElements = 0;
