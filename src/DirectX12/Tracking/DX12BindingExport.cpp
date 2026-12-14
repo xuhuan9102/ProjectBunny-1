@@ -697,6 +697,20 @@ DX12FrameAnalysisDumpResult DX12BindingFrameExport::WriteBindingTrace()
 				event.indexBuffer.BufferLocation,
 				event.indexBuffer.SizeInBytes,
 				event.indexBuffer.Format);
+			if (event.indexBufferValid && event.kind == "draw_indexed") {
+				const D3D12_DRAW_INDEXED_ARGUMENTS draw{event.indexCountPerInstance, event.instanceCount,
+					event.startIndexLocation, event.baseVertexLocation, event.startInstanceLocation};
+				const auto identity = DX12HuntCaptureIbIdentity(event.indexBuffer, draw);
+				if (identity.drawHash)
+					DX12FrameAnalysis::LogJsonFunc("DrawHuntIdentity",
+						"\"call_index\":%llu,\"draw_hash\":\"%016llx\",\"browse_ib_hash\":\"%08x\"",
+						static_cast<unsigned long long>(event.serial),
+						static_cast<unsigned long long>(identity.drawHash), identity.browseIbHash);
+			}
+			const bool compute = DX12BindingTrackerQuery::IsDispatchEvent(event);
+			const auto &constants = compute ? event.computeRootConstants : event.graphicsRootConstants;
+			for (const auto &root : constants)
+				DX12FrameAnalysisManifest::WriteRootConstants(event.serial, compute, root);
 			++result.written;
 		}
 	}

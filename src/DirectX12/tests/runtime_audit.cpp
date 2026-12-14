@@ -928,6 +928,8 @@ void TestHuntingKeyBindings()
 		{L"previous_vertexbuffer", A::HuntPreviousVB}, {L"next_vertexbuffer", A::HuntNextVB},
 		{L"mark_vertexbuffer", A::HuntMarkVB}, {L"previous_indexbuffer", A::HuntPreviousIB},
 		{L"next_indexbuffer", A::HuntNextIB}, {L"mark_indexbuffer", A::HuntMarkIB},
+		{L"previous_indexrange", A::HuntPreviousIBRange}, {L"next_indexrange", A::HuntNextIBRange},
+		{L"previous_vertexrange", A::HuntPreviousVBRange}, {L"next_vertexrange", A::HuntNextVBRange},
 		{L"previous_computeshader", A::HuntPreviousCS}, {L"next_computeshader", A::HuntNextCS},
 		{L"mark_computeshader", A::HuntMarkCS}, {L"previous_pixelshader", A::HuntPreviousPS},
 		{L"next_pixelshader", A::HuntNextPS}, {L"mark_pixelshader", A::HuntMarkPS},
@@ -956,6 +958,9 @@ void TestHuntingKeyBindings()
 	Require(!poll(14004, {}) && poll(14005, {VK_NUMPAD0}) == mask(A::HuntToggle),
 		"soft-disabled Hunting keeps its independent toggle");
 	poll(14006, {});
+	Require(poll(15000, {VK_CONTROL, VK_NUMPAD8}) == mask(A::HuntNextIBRange) &&
+		!poll(15001, {}) && poll(15002, {VK_NUMPAD8}) == mask(A::HuntNextIB),
+		"default Ctrl+Num8 navigates ranges independently of Num8");
 }
 
 void TestHuntingModes()
@@ -1773,6 +1778,9 @@ void TestPreSkinReloadRetirement(ID3D12Device *device)
 		gPendingPreSkinSubmissions.empty(), "GPU completion releases both submissions' retirement references");
 }
 
+ComPtr<ID3D12PipelineState> MakeVertexIdAuditPipeline(ID3D12Device *device, bool withPixelShader = false,
+	DXGI_FORMAT targetFormat = DXGI_FORMAT_UNKNOWN);
+
 void TestHuntingActiveIaBuffers(ID3D12Device *device)
 {
 	auto trackedBuffer = [device](UINT width = 4096) {
@@ -1803,9 +1811,9 @@ void TestHuntingActiveIaBuffers(ID3D12Device *device)
 		IID_PPV_ARGS(&list)));
 
 	DX12HuntApplyConfiguration(1u);
-	auto bind = [&](ID3D12Resource *index, UINT offset, ID3D12Resource *vertexCopy = nullptr) {
+	auto bind = [&](ID3D12Resource *index, UINT offset, ID3D12Resource *vertexCopy = nullptr, UINT indexBytes = 64) {
 		DX12HuntResetCommandList(list.Get(), nullptr);
-		const D3D12_INDEX_BUFFER_VIEW ib{index->GetGPUVirtualAddress() + offset, 64, DXGI_FORMAT_R16_UINT};
+		const D3D12_INDEX_BUFFER_VIEW ib{index->GetGPUVirtualAddress() + offset, indexBytes, DXGI_FORMAT_R16_UINT};
 		const D3D12_VERTEX_BUFFER_VIEW vb{(vertexCopy ? vertexCopy : vertex.Get())->GetGPUVirtualAddress() + offset, 64, 16};
 		const D3D12_VERTEX_BUFFER_VIEW views[] = {vb, vb};
 		DX12CommandListRuntime::RememberIndexBuffer(list.Get(), &ib);
@@ -1815,28 +1823,36 @@ void TestHuntingActiveIaBuffers(ID3D12Device *device)
 		DX12HuntRecordDraw(list.Get(), true, 0, 3, 0, 0, 0);
 		DX12HuntPublishCommandList(list.Get());
 	};
-	auto overlayHas = [](const wchar_t *text) {
+	auto overlayText = [] {
 		wchar_t overlay[1024] = {};
 		DX12HuntComposeOverlayText(overlay, ARRAYSIZE(overlay));
-		return wcsstr(overlay, text) != nullptr;
+		return std::wstring(overlay);
 	};
+	auto overlayHas = [&](const wchar_t *text) { return overlayText().find(text) != std::wstring::npos; };
 	bind(firstIndex.Get(), 0);
 	record();
 	Require(overlayHas(L"IB:0/0  VB:0/0"), "idle Hunting performs no IA search");
 	DX12HuntNextIB();
-	for (UINT offset = 0; offset < 1024; offset += 64) {
-		bind(firstIndex.Get(), offset);
+	const auto depthOnly = MakeVertexIdAuditPipeline(device, true);
+	DX12CommandListRuntime::RememberPipelineState(list.Get(), depthOnly.Get());
+	bind(differentIndex.Get(), 0);
+	record();
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:0/0  VB:0/0"), "an RT-less PSO with a pixel shader does not produce a candidate");
+	DX12CommandListRuntime::RememberPipelineState(list.Get(), nullptr);
+	for (int frame = 0; frame < 4; ++frame) {
+		bind(firstIndex.Get(), 0);
 		record();
 		DX12HuntOnPresent();
 	}
 	Require(overlayHas(L"IB:1/1  VB:0/0"), "focused Hunting deduplicates index views and skips vertex views");
 
 	DX12HuntNextIB();
-	constexpr UINT selectedOffset = 1024;
+	constexpr UINT selectedOffset = 0;
 	const auto draw = DX12IaDrawInvocation::ForDrawIndexedInstanced(3, 1, 0, 0, 0);
 	DX12IaReplacementExecutorCallbacks callbacks;
 	callbacks.drawIndexedInstanced = [](ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT) {
-		Require(false, "Hunting suppresses the selected resource at its new offset");
+		Require(false, "Hunting suppresses the selected geometry range");
 	};
 	bind(firstIndex.Get(), selectedOffset);
 	DX12DrawHookFlow::ExecuteHook(list.Get(), draw, callbacks, DX12HotPathState::FLAG_HUNT_ENABLED);
@@ -1854,43 +1870,65 @@ void TestHuntingActiveIaBuffers(ID3D12Device *device)
 	Require(viewHash == DX12HashIaBufferContentView(secondIndex->GetGPUVirtualAddress(),
 		64, 0, format, 0), "the two physical buffers have equal original view hashes");
 	bind(secondIndex.Get(), selectedOffset, duplicateVertex.Get());
-	Require(DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 0, 0),
-		"the selection also suppresses another physical copy of the same buffer layout");
+	Require(!DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 0, 0),
+		"the same legacy view hash on a different allocation does not hide another object");
 	record();
-	Require(overlayHas(L"IB:1/1  VB:0/0"), "physical index copies do not create duplicate rows");
-	for (UINT frame = 0; frame < 16; ++frame) {
-		const auto transientIndex = trackedBuffer();
-		bind(transientIndex.Get(), frame * 64, duplicateVertex.Get());
+	Require(overlayHas(L"IB:1/1  VB:0/0"), "new submissions do not alter the published list before Present");
+	bind(firstIndex.Get(), 0);
+	record();
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:1/1  VB:0/0") && overlayHas(expectedHash),
+		"a new live range leaves the active browse position and total unchanged");
+	DX12HuntNextIB();
+	Require(overlayHas(L"IB:1/1  VB:0/0") && overlayHas(expectedHash),
+		"wrapping a one-slot snapshot leaves new live ranges for an explicit refresh");
+	DX12HuntResetSelection();
+	DX12HuntNextIB();
+	bind(firstIndex.Get(), 0);
+	record();
+	bind(secondIndex.Get(), 0);
+	record();
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:1/2  VB:0/0"), "a refreshed list keeps separate index buffers with the same legacy hash");
+	DX12HuntResetSelection();
+	DX12HuntNextIB();
+	for (int frame = 0; frame < 2; ++frame) {
+		bind(firstIndex.Get(), 0, duplicateVertex.Get());
 		record();
 		DX12HuntOnPresent();
 	}
-	Require(overlayHas(L"IB:1/1  VB:0/0"), "rotating physical addresses keep a stable selection and row count");
+	Require(overlayHas(L"IB:1/1  VB:0/0"), "allocations absent from the latest frame expire");
+	DX12HuntApplyConfiguration(1u, 6);
 	bind(differentIndex.Get(), selectedOffset);
 	Require(!DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 0, 0),
 		"a different buffer layout is not hidden by the selection");
 	record();
 	DX12HuntOnPresent();
 	DX12HuntOnPresent();
-	Require(overlayHas(L"/2  VB:0/0") && overlayHas(expectedHash),
-		"Hunting retains candidates and the current index-buffer selection across missing submissions");
+	Require(overlayHas(L"IB:1/1  VB:0/0") && overlayHas(expectedHash),
+		"configured history retains a matching index range across missing submissions");
 
 	DX12HuntApplyConfiguration(1u, 0);
 	DX12HuntPublishCommandList(list.Get());
 	DX12HuntOnPresent();
-	Require(overlayHas(L"IB:0/1  VB:0/0"), "configured expiry removes the inactive buffer and its selection");
+	Require(overlayHas(L"IB:1/1  VB:0/0") && overlayHas(L"IB selection not submitted") && !overlayHas(expectedHash),
+		"configured expiry removes the absent range from the browse list");
 	DX12HuntPublishCommandList(list.Get());
 	DX12HuntOnPresent();
-	Require(overlayHas(L"IB:0/1  VB:0/0"), "resubmitting a recorded list keeps its buffers active");
+	Require(overlayHas(L"IB:1/1  VB:0/0") && overlayHas(L"IB selection not submitted") && !overlayHas(expectedHash),
+		"resubmitting a different recorded list does not move the cursor");
 	DX12HuntOnPresent();
-	Require(overlayHas(L"IB:0/0  VB:0/0"), "configured expiry removes the remaining buffers");
+	Require(overlayHas(L"IB:1/1  VB:0/0") && overlayHas(L"IB selection not submitted"),
+		"a Present without an indexed submission keeps the browse position");
 
 	DX12HuntApplyConfiguration(1u);
+	DX12HuntResetSelection();
+	DX12HuntPreviousIB();
 	bind(firstIndex.Get(), 0);
 	record();
 	bind(differentIndex.Get(), 0);
 	record();
-	Require(overlayHas(L"IB:0/2  VB:0/0"), "new candidates start with no selection");
-	DX12HuntPreviousIB();
+	DX12HuntOnPresent();
 	Require(overlayHas(L"IB:2/2  VB:0/0"), "previous selects the last index buffer when unselected");
 	DX12HuntNextIB();
 	Require(overlayHas(L"IB:1/2  VB:0/0"), "next wraps from the last index buffer to the first");
@@ -1900,10 +1938,14 @@ void TestHuntingActiveIaBuffers(ID3D12Device *device)
 	bind(firstIndex.Get(), 0);
 	record();
 	DX12HuntOnPresent();
-	Require(overlayHas(L"IB:0/0  VB:1/1"),
-		"switching focus clears the prior category and deduplicates vertex slots");
+	Require(overlayHas(L"IB:0/0  VB:1/1") && overlayHas(L"Ranges 2"),
+		"switching focus clears the prior category and groups the two vertex slots");
+	DX12HuntNextVBRange();
+	Require(overlayHas(L"Range 1/2") && overlayHas(L"Slot 0"), "vertex slot details are independently selectable");
 	Require(DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 0, 0),
 		"the focused vertex candidate still suppresses its draw");
+	Require(!DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 1, 0),
+		"the focused vertex candidate leaves another index range visible");
 	DX12HuntPreviousIB();
 	bind(firstIndex.Get(), 0);
 	record();
@@ -1913,6 +1955,154 @@ void TestHuntingActiveIaBuffers(ID3D12Device *device)
 	Require(overlayHas(L"IB:2/2  VB:0/0"), "reverse from a cold search selects the last candidate");
 	DX12HuntResetSelection();
 	Require(overlayHas(L"IB:0/0  VB:0/0"), "done hunting clears the IA candidates");
+	DX12HuntNextIB();
+	const auto colorLayer = MakeVertexIdAuditPipeline(device, true, DXGI_FORMAT_R8G8B8A8_UNORM);
+	const auto otherLayer = MakeVertexIdAuditPipeline(device, true, DXGI_FORMAT_R16G16B16A16_FLOAT);
+	bind(firstIndex.Get(), 0);
+	DX12CommandListRuntime::RememberPipelineState(list.Get(), colorLayer.Get());
+	DX12HuntRecordDraw(list.Get(), true, 0, 3, 0, 0, 0, 0, 2);
+	DX12HuntRecordDraw(list.Get(), true, 0, 6, 0, 12, 3, 4, 1);
+	DX12HuntRecordDraw(list.Get(), true, 0, 6, 0, 12, 9, 4, 1);
+	DX12HuntPublishCommandList(list.Get());
+	bind(firstIndex.Get(), 0);
+	DX12CommandListRuntime::RememberPipelineState(list.Get(), otherLayer.Get());
+	for (int i = 0; i < 4; ++i)
+		DX12HuntRecordDraw(list.Get(), true, 0, 3, 0, 0, 0, 0, 2);
+	DX12HuntPublishCommandList(list.Get());
+	bind(firstIndex.Get(), 24);
+	DX12HuntRecordDraw(list.Get(), true, 0, 6, 0, 0, 3, 4, 1);
+	DX12HuntPublishCommandList(list.Get());
+	DX12HuntOnPresent();
+	bind(firstIndex.Get(), 0);
+	Require(overlayHas(L"IB:1/3") && overlayHas(L"FirstIndex 0  IndexCount 3") &&
+		overlayHas(L"FirstInstance 0  InstanceCount 2"),
+		"the default navigation lists each geometry range and merges repeated passes for the same range");
+	auto drawHash = [&] {
+		const auto overlay = overlayText();
+		const auto marker = overlay.find(L"  Draw ");
+		Require(marker != std::wstring::npos, "the selected IB range shows its independent hash");
+		return overlay.substr(marker + 7, 16);
+	};
+	const auto firstHash = drawHash();
+	Require(DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 0, 0, 0, 2) &&
+		!DX12HuntShouldSkipDraw(list.Get(), true, 0, 6, 0, 12, 3, 4, 1),
+		"Hunting hides exactly the selected index and instance range");
+	DX12CommandListRuntime::RememberPipelineState(list.Get(), depthOnly.Get());
+	Require(DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 0, 0, 0, 2),
+		"the selected geometry also disappears in a depth pass");
+	DX12HuntNextIB();
+	Require(overlayHas(L"IB:2/3") && overlayHas(L"FirstIndex 12  IndexCount 6  BaseVertex 3") &&
+		overlayHas(L"IndexByteOffset 24") &&
+		DX12HuntShouldSkipDraw(list.Get(), true, 0, 6, 0, 12, 3, 4, 1) &&
+		!DX12HuntShouldSkipDraw(list.Get(), true, 0, 6, 0, 12, 9, 4, 1),
+		"the next range is independently selectable even when another draw reuses its indices at a different base vertex");
+	bind(firstIndex.Get(), 24);
+	Require(DX12HuntShouldSkipDraw(list.Get(), true, 0, 6, 0, 0, 3, 4, 1),
+		"offsetting the view and adjusting the first index still hits the same selected bytes");
+	bind(firstIndex.Get(), 0);
+	const auto secondHash = drawHash();
+	DX12HuntNextIBRange();
+	Require(overlayHas(L"IB:3/3") && overlayHas(L"FirstIndex 12  IndexCount 6  BaseVertex 9"),
+		"the previous range shortcut remains an alias for the normal range navigation");
+	const auto thirdHash = drawHash();
+	Require(firstHash != secondHash && secondHash != thirdHash && firstHash != thirdHash,
+		"each of the three geometry ranges has its own hash");
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:3/3"), "an extra Present leaves all ranges from the last indexed frame intact");
+	bind(firstIndex.Get(), 0);
+	DX12CommandListRuntime::RememberPipelineState(list.Get(), colorLayer.Get());
+	DX12HuntRecordDraw(list.Get(), true, 0, 3, 0, 0, 0, 0, 2);
+	DX12HuntPublishCommandList(list.Get());
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:3/3") && overlayHas(L"IB selection not submitted") &&
+		!DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 0, 0, 0, 2),
+		"an absent selection keeps its browse position without hiding a different range");
+	DX12HuntNextIB();
+	Require(overlayHas(L"IB:1/3") &&
+		DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 0, 0, 0, 2),
+		"the next range can still be selected after browsing an expired match");
+	bind(firstIndex.Get(), 0);
+	auto *state = DX12CommandListRuntime::GetStatePtrFast(list.Get());
+	Require(state, "the hunting list has tracked rasterizer state");
+	state->scissorRects[0] = {4, 0, 4, 64};
+	state->scissorRectCount = 1;
+	record();
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:1/3") && overlayHas(L"IB selection not submitted"),
+		"an indexed frame with fully clipped scissors has no live selection");
+	state->scissorRects[1] = {0, 0, 64, 64};
+	state->scissorRectCount = 2;
+	DX12HuntRecordDraw(list.Get(), true, 0, 3, 0, 0, 0, 0, 2);
+	DX12HuntPublishCommandList(list.Get());
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:1/3") && !overlayHas(L"IB selection not submitted"),
+		"a draw with at least one nonempty scissor restores the live match");
+
+	state->scissorRectCount = 0;
+	DX12HuntResetSelection();
+	DX12HuntNextIB();
+	auto recordRingView = [&](UINT offset, UINT firstMissing = UINT_MAX, UINT missingCount = 1) {
+		bind(firstIndex.Get(), offset, nullptr, 512);
+		for (UINT range = 0; range < 40; ++range)
+			if (range < firstMissing || range - firstMissing >= missingCount)
+				DX12HuntRecordDraw(list.Get(), true, 0, 3, 0, range * 3, 0);
+		DX12HuntPublishCommandList(list.Get());
+	};
+	recordRingView(0);
+	DX12HuntOnPresent();
+	for (int step = 0; step < 18; ++step)
+		DX12HuntNextIB();
+	Require(overlayHas(L"IB:19/40") && overlayHas(L"IndexByteOffset 108"), "select range 19 in a streamed IB view");
+	const auto referenceText = overlayText();
+	recordRingView(512);
+	DX12HuntOnPresent();
+	Require(overlayText() == referenceText, "a uniquely relocated view keeps its visible identity and browse position");
+	recordRingView(512, 0);
+	DX12HuntOnPresent();
+	Require(overlayText() == referenceText,
+		"an unrelated earlier range disappearing cannot change the selected hash, position or total");
+	bind(firstIndex.Get(), 1024, nullptr, 512);
+	Require(DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 54, 0) &&
+		!DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 57, 0),
+		"repeated streaming relocation follows the selected range and leaves its neighbor visible");
+	bind(firstIndex.Get(), 1536, nullptr, 512);
+	Require(!DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 54, 0),
+		"at most one exact view can match the range in one submission batch");
+	recordRingView(1024, 18, 6);
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:19/40") && overlayHas(L"IB selection not submitted"),
+		"the previously selected range has no live match in the latest batch");
+	for (int position = 20; position <= 24; ++position) {
+		DX12HuntNextIB();
+		Require(overlayHas((L"IB:" + std::to_wstring(position) + L"/40").c_str()) &&
+			overlayHas(L"IB selection not submitted"), "next keeps each absent slot in sequence");
+	}
+	DX12HuntNextIB();
+	Require(overlayHas(L"IB:25/40") && overlayHas(L"FirstIndex 72"), "next reaches the first live slot after a gap");
+	DX12HuntPreviousIB();
+	Require(overlayHas(L"IB:24/40") && overlayHas(L"IB selection not submitted"),
+		"previous steps back into the same gap without rebuilding the list");
+	for (int step = 0; step < 16; ++step)
+		DX12HuntNextIB();
+	Require(overlayHas(L"IB:40/40"), "all surviving ranges remain reachable after a deletion");
+	recordRingView(1024);
+	recordRingView(1536);
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:40/40") &&
+		!DX12HuntShouldSkipDraw(list.Get(), true, 0, 3, 0, 54, 0),
+		"two simultaneous views stay separate and keep the exact surviving range selected");
+	DX12HuntNextIB();
+	Require(overlayHas(L"IB:1/40") && overlayHas(L"IndexByteOffset 1024"),
+		"wrapping preserves the snapshot and resolves a previously unselected range through its last physical view");
+	DX12HuntPreviousIB();
+	Require(overlayHas(L"IB:40/40"), "reverse wrap lands at the end of the same snapshot");
+	DX12HuntResetSelection();
+	DX12HuntNextIB();
+	recordRingView(1024);
+	recordRingView(1536);
+	DX12HuntOnPresent();
+	Require(overlayHas(L"IB:1/80"), "refresh lists both simultaneous views with all of their ranges");
+
 	DX12HuntUnregisterCommandList(list.Get());
 	DX12CommandListRuntime::Unregister(list.Get());
 	DX12HuntApplyConfiguration(2u);
@@ -3565,7 +3755,7 @@ void TestPresentIndexBuffers(ID3D12Device *device, ID3D12CommandQueue *queue, ID
 		std::filesystem::remove(dir / name);
 }
 
-ComPtr<ID3D12PipelineState> MakeVertexIdAuditPipeline(ID3D12Device *device, bool withPixelShader = false)
+ComPtr<ID3D12PipelineState> MakeVertexIdAuditPipeline(ID3D12Device *device, bool withPixelShader, DXGI_FORMAT targetFormat)
 {
 	constexpr char shader[] = "float4 main(uint id:SV_VertexID):SV_Position{return float4(id,0,0,1);}";
 	ComPtr<ID3DBlob> vs;
@@ -3573,17 +3763,20 @@ ComPtr<ID3D12PipelineState> MakeVertexIdAuditPipeline(ID3D12Device *device, bool
 		0, 0, &vs, nullptr));
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
 	Bunny::DX12CustomShaderPipelineAssembler::FillGraphicsPipelineDesc(
-		{}, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, nullptr, &desc);
+		{}, targetFormat == DXGI_FORMAT_UNKNOWN ? DXGI_FORMAT_R8G8B8A8_UNORM : targetFormat, nullptr, nullptr, &desc);
 	desc.pRootSignature = Bunny::DX12CustomShaderPipelineCache::EnsureRootSignature(device);
 	desc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
 	ComPtr<ID3DBlob> ps;
 	if (withPixelShader) {
-		constexpr char pixel[] = "void main(){}";
-		Check(D3DCompile(pixel, sizeof(pixel) - 1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps, nullptr));
+		const std::string_view pixel = targetFormat == DXGI_FORMAT_UNKNOWN ? "void main(){}" :
+			"float4 main():SV_Target{return float4(1,1,1,1);}";
+		Check(D3DCompile(pixel.data(), pixel.size(), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps, nullptr));
 		desc.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
 	}
-	desc.NumRenderTargets = 0;
-	desc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+	if (targetFormat == DXGI_FORMAT_UNKNOWN) {
+		desc.NumRenderTargets = 0;
+		desc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+	}
 	ComPtr<ID3D12PipelineState> pipeline;
 	Check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)));
 	DX12RecordGraphicsPipelineState(pipeline.Get(), &desc);

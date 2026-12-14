@@ -39,6 +39,10 @@ enum class DX12UiActionBits : LONG
 	HuntMarkVB = 1 << 21,
 	WipeUserConfig = 1 << 22,
 	InputToggled = 1 << 23,
+	HuntPreviousIBRange = 1 << 24,
+	HuntNextIBRange = 1 << 25,
+	HuntPreviousVBRange = 1 << 26,
+	HuntNextVBRange = 1 << 27,
 };
 
 // Present polls these bindings even when hunting is off. Input edges survive
@@ -68,6 +72,10 @@ class DX12HuntingHotkeys
 		{ Action::HuntPreviousVB, L"previous_vertexbuffer", L"no_modifiers no_VK_DECIMAL VK_DIVIDE", true },
 		{ Action::HuntNextVB, L"next_vertexbuffer", L"no_modifiers no_VK_DECIMAL VK_MULTIPLY", true },
 		{ Action::HuntMarkVB, L"mark_vertexbuffer", L"no_modifiers no_VK_DECIMAL VK_SUBTRACT", false },
+		{ Action::HuntPreviousIBRange, L"previous_indexrange", L"ctrl no_alt no_shift no_VK_DECIMAL VK_NUMPAD7", true },
+		{ Action::HuntNextIBRange, L"next_indexrange", L"ctrl no_alt no_shift no_VK_DECIMAL VK_NUMPAD8", true },
+		{ Action::HuntPreviousVBRange, L"previous_vertexrange", L"ctrl no_alt no_shift no_VK_DECIMAL VK_DIVIDE", true },
+		{ Action::HuntNextVBRange, L"next_vertexrange", L"ctrl no_alt no_shift no_VK_DECIMAL VK_MULTIPLY", true },
 		{ Action::HuntPreviousCS, L"previous_computeshader", L"no_modifiers VK_DECIMAL VK_NUMPAD1", true },
 		{ Action::HuntNextCS, L"next_computeshader", L"no_modifiers VK_DECIMAL VK_NUMPAD2", true },
 		{ Action::HuntMarkCS, L"mark_computeshader", L"no_modifiers VK_DECIMAL VK_NUMPAD3", false },

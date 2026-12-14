@@ -1490,6 +1490,10 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 				(DX12RuntimeState::UsesRenderedRecordingClock() || DX12DiagProf::FrameTelemetryEnabled()) &&
 				DX12ExecuteIndirectRuntime::HasGraphicsDraw(DX12WrapperRuntimeUtils::UnwrapCommandSignature(pCommandSignature)))
 				MarkRenderedGraphicsWork();
+			if (MaxCommandCount == 1 && !pCountBuffer && DX12HuntIsSearchingDrawRanges())
+				DX12ExecuteIndirectRuntime::RecordHuntingIndexRange(mCommandList,
+					DX12WrapperRuntimeUtils::UnwrapCommandSignature(pCommandSignature),
+					DX12WrapperRuntimeUtils::UnwrapResource(pArgumentBuffer), ArgumentBufferOffset);
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::ExecuteIndirect, MaxCommandCount, ArgumentBufferOffset, CountBufferOffset);
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::ExecuteIndirect);
 			if (DX12Mcp::Tracing.load(std::memory_order_relaxed))

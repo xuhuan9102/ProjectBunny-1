@@ -2467,9 +2467,9 @@ bool DX12ModRuntimeLoad(
 	DX12Mcp::Configure(mcpEnabled);
 	DX12DiagLog::SetDebugEnabled(migoto::ReadIniLogVerbosity(configPath) == migoto::LogVerbosity::DEBUG);
 	DX12McpMonitor::Emit(DX12McpMonitor::Kind::Info, "mod_config_loaded");
-	int bufferHashLifetime = -1;
-	iniLoad.document.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &bufferHashLifetime);
-	DX12HuntApplyConfiguration(configuredHunting, bufferHashLifetime);
+	int bufferHashLifetime = 0;
+	const bool configuredLifetime = iniLoad.document.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &bufferHashLifetime);
+	DX12HuntApplyConfiguration(configuredHunting, configuredLifetime ? std::optional(bufferHashLifetime) : std::nullopt);
 	ClearPreSkinRuntimeState();
 	DX12ConfigureNativePaletteTracking(nativePaletteTracking &&
 		DX12StageGates::Enabled(DX12StageGates::Gate::ModPreskinProbe), gpuPaletteHistory);

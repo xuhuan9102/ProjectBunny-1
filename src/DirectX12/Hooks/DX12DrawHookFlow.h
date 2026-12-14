@@ -298,7 +298,7 @@ public:
 			draw.indexed ? draw.indexCount : 0,
 			draw.indexed ? 0 : draw.firstVertex,
 			draw.indexed ? draw.firstIndex : 0,
-			draw.indexed ? draw.baseVertex : 0);
+			draw.indexed ? draw.baseVertex : 0, draw.firstInstance, draw.instanceCount);
 	}
 
 	static void RecordHuntDraw(
@@ -311,7 +311,7 @@ public:
 			draw.indexed ? draw.indexCount : 0,
 			draw.indexed ? 0 : draw.firstVertex,
 			draw.indexed ? draw.firstIndex : 0,
-			draw.indexed ? draw.baseVertex : 0);
+			draw.indexed ? draw.baseVertex : 0, draw.firstInstance, draw.instanceCount);
 	}
 
 	static void RecordBindingDraw(

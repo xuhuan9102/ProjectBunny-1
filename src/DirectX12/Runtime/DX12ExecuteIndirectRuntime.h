@@ -52,6 +52,27 @@ public:
 			terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
 	}
 
+	static void RecordHuntingIndexRange(ID3D12GraphicsCommandList *list, ID3D12CommandSignature *signature,
+		ID3D12Resource *arguments, UINT64 argumentOffset)
+	{
+		D3D12_INDIRECT_ARGUMENT_DESC argument{};
+		UINT bytes = sizeof(argument);
+		if (!signature || !arguments || FAILED(signature->GetPrivateData(rootChangesKey, &bytes, &argument)) ||
+			bytes != sizeof(argument) || argument.Type != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)
+			return;
+		const UINT64 address = arguments->GetGPUVirtualAddress();
+		if (!address || argumentOffset > UINT64_MAX - address)
+			return;
+		const uint8_t *data = nullptr;
+		size_t size = 0;
+		D3D12_DRAW_INDEXED_ARGUMENTS draw{};
+		if (!DX12TryGetBufferContent(address + argumentOffset, sizeof(draw), &data, &size) || size != sizeof(draw))
+			return;
+		memcpy(&draw, data, sizeof(draw));
+		DX12HuntRecordDraw(list, true, 0, draw.IndexCountPerInstance, 0, draw.StartIndexLocation,
+			draw.BaseVertexLocation, draw.StartInstanceLocation, draw.InstanceCount, true);
+	}
+
 	static void ObserveRootChanges(ID3D12CommandSignature *signature, DX12SimulateContext &state, bool trackCompute)
 	{
 		std::array<D3D12_INDIRECT_ARGUMENT_DESC, 8> local;

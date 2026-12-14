@@ -23,17 +23,26 @@ void DX12HuntObservePipelineState(ID3D12PipelineState *pipelineState);
 void DX12HuntRecordDraw(
 	ID3D12GraphicsCommandList *commandList, bool indexed,
 	UINT vertexCount, UINT indexCount, UINT firstVertex, UINT firstIndex,
-	INT baseVertex);
+	INT baseVertex, UINT firstInstance = 0, UINT instanceCount = 1, bool indirect = false);
 void DX12HuntPublishCommandList(ID3D12GraphicsCommandList *commandList);
 void DX12HuntRecordDispatch(ID3D12GraphicsCommandList *commandList);
 bool DX12HuntShouldSkipDraw(
 	ID3D12GraphicsCommandList *commandList, bool indexed,
 	UINT vertexCount, UINT indexCount, UINT firstVertex, UINT firstIndex,
-	INT baseVertex);
+	INT baseVertex, UINT firstInstance = 0, UINT instanceCount = 1);
 bool DX12HuntShouldSkipDispatch(ID3D12GraphicsCommandList *commandList);
 unsigned DX12HuntGetMode();
-void DX12HuntApplyConfiguration(std::optional<unsigned> configured, int bufferHashLifetime = -1);
+void DX12HuntApplyConfiguration(std::optional<unsigned> configured,
+	std::optional<int> bufferHashLifetime = std::nullopt);
 bool DX12HuntIsEnabled();
+bool DX12HuntIsSearchingDrawRanges();
+struct DX12CapturedIbIdentity
+{
+	UINT64 drawHash = 0;
+	UINT32 browseIbHash = 0;
+};
+DX12CapturedIbIdentity DX12HuntCaptureIbIdentity(const D3D12_INDEX_BUFFER_VIEW &view,
+	const D3D12_DRAW_INDEXED_ARGUMENTS &draw);
 bool DX12HuntNeedsHotPath();
 void DX12HuntToggle();
 void DX12HuntOnPresent();
@@ -47,6 +56,10 @@ void DX12HuntPreviousIB();
 void DX12HuntNextIB();
 void DX12HuntPreviousVB();
 void DX12HuntNextVB();
+void DX12HuntPreviousIBRange();
+void DX12HuntNextIBRange();
+void DX12HuntPreviousVBRange();
+void DX12HuntNextVBRange();
 void DX12HuntCopySelectedHash(HuntCopyTarget target);
 void DX12HuntResetSelection();
 // Composes the DX11-style green hunting text (counts, selected hashes,

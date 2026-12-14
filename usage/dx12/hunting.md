@@ -16,14 +16,17 @@ DX11 在处理值 0 时会跳过定位热键注册，随后将运行时值设为
 
 停在目标可见的场景，切换选择，观察哪些物体被跳过绘制。找到目标后复制 Hash。
 
-IB 和 VB 的分母是本轮定位已发现的缓冲区布局数。相同布局的跨帧副本、绑定偏移和同规格的 VB 槽位共用一个条目，选中后一起隐藏。显示和复制使用这个条目首次见到的实际绑定 Hash，可用于原有 `ib` 和 `vb` 匹配。`[Hunting]` 的 `overlay_buffer_hash_lifetime` 默认是 `-1`，保留已发现的候选。设为非负整数可以在指定帧数后清掉未再次提交的候选。`0` 表示未选中，按「上一个」会到末项。
+IB 按几何范围定位。相同 IB 中位置、索引数量、基顶点或实例范围不同的绘制各有一项和一个 `Draw` Hash。多个渲染通道重复提交同一范围时只列一项，隐藏时跳过所有匹配的直接绘制。HUD 同时显示当前绑定的 `IB` Hash、起始索引、索引数量、基顶点、实例和相对缓冲区起点的字节偏移。`Draw` 用于在当前资源生命周期内区分范围，小键盘 `9` 复制的是供 Mod `ib` 匹配的缓冲区 Hash。VB 默认按缓冲区切换，按住 Ctrl 切换组内绘制范围。
+
+候选列表会过滤已识别为深度专用的通道和裁剪矩形全为空的绘制。反射、离屏颜色通道及已提交但最后被 GPU 丢弃的几何仍可能出现。IB 候选在 Present 处理结束时按完整批次发布，没有新索引绘制提交时沿用上一次结果。HUD 的序号和总数固定在本轮开始时的列表，`7/8` 每次移动一项，并在首尾循环。选中的范围缺席时，HUD 保留序号并显示缺席状态，同时停止跳过绘制。换镜头后用小键盘 `+` 清除选择，再按 `7/8` 获取新列表。同一分配中只有一个对应视图时，候选可以随视图搬动，HUD 保留其浏览哈希。小键盘 `9` 复制当前绑定视图的 IB 哈希。VB 默认允许候选缺席 6 次 Present。`[Hunting]` 的 `overlay_buffer_hash_lifetime` 可以覆盖这两个默认值，单位分别是有索引提交的帧和 Present。设置 `-1` 可保留历史候选。
 
 | 目标 | 上一个 | 下一个 | 复制 Hash |
 | --- | --- | --- | --- |
 | 像素着色器 PS | 1 | 2 | 3 |
 | 顶点着色器 VS | 4 | 5 | 6 |
-| 索引缓冲区 IB | 7 | 8 | 9 |
+| IB 几何范围 | 7 | 8 | 9 |
 | 顶点缓冲区 VB | `/` | `*` | `-` |
+| VB 组内绘制范围 | Ctrl + `/` | Ctrl + `*` | `-` |
 | 计算着色器 CS | `.` + 1 | `.` + 2 | `.` + 3 |
 
 按**小键盘 `+`**清除选择，并重新积累 IB/VB 候选。复制 Hash 不会导出着色器文件。
@@ -38,7 +41,7 @@ next_pixelshader = ctrl no_shift no_alt VK_RIGHT
 repeat_rate = 4
 ```
 
-上一个、下一个和复制 Hash 分别使用 `previous_`、`next_` 和 `mark_` 前缀。目标后缀是 `pixelshader`、`vertexshader`、`computeshader`、`indexbuffer` 或 `vertexbuffer`。定位开关对应 `toggle_hunting`，清除选择对应 `done_hunting`。`repeat_rate = 0` 时每次按键只前进一步，复制 Hash 始终每次按键只触发一次。
+上一个、下一个和复制 Hash 分别使用 `previous_`、`next_` 和 `mark_` 前缀。目标后缀是 `pixelshader`、`vertexshader`、`computeshader`、`indexbuffer` 或 `vertexbuffer`。`previous_indexrange` 和 `next_indexrange` 也可切换 IB 几何范围，VB 组内导航用 `previous_vertexrange` 和 `next_vertexrange`。定位开关对应 `toggle_hunting`，清除选择对应 `done_hunting`。`repeat_rate = 0` 时每次按键只前进一步，复制 Hash 始终每次按键只触发一次。
 
 组合键用空格分隔。`no_modifiers` 要求松开 Ctrl、Alt、Shift 和两个 Win 键，`no_VK_DECIMAL` 要求松开小键盘小数点。等号右侧留空可禁用该操作。旧配置省略这些键时沿用原快捷键。也支持 XInput 手柄。例如将 `toggle_hunting` 设为 `XB2_START`，即可用 2 号手柄的 Start 键切换定位。键盘与手柄可以组成同一组合键。
 

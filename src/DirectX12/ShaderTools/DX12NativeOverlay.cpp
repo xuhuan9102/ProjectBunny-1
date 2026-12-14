@@ -1309,7 +1309,7 @@ float4 PSMain(PSIn input) : SV_TARGET
 			EmitLineCentered(L"Shader Hunting Mode (DX12)",
 				mBackH - 2.0f * (mCellH + kLineGap) - kTextMarginY, kHuntGreen);
 			EmitLineCentered(
-				L"Num0 off | 1/2 4/5 7/8 / * prev/next PS VS IB VB | 3 6 9 - copy hash | "
+				L"Num0 off | 1/2 4/5 PS VS | 7/8 IB ranges | / * VB | Ctrl+/ * VB ranges | 3 6 9 - copy hash | "
 				L".+1/2/3 CS | Num+ done | F8 frame F9 shaders F10 reload | F11 profiling",
 				mBackH - (mCellH + kLineGap) - kTextMarginY, kHuntDim);
 		} else if (notice && notice[0]) {

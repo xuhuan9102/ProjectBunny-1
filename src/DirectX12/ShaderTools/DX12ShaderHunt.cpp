@@ -16,6 +16,8 @@
 #include <string.h>
 
 #include <algorithm>
+#include <compare>
+#include <array>
 #include <iterator>
 #include <map>
 #include <new>
@@ -39,14 +41,93 @@ struct StageSelection
 struct IaVisit
 {
 	uint32_t viewHash = 0;
-	UINT64 lastSubmittedPresent = 0;
+	UINT format = 0;
+	UINT viewBytes = 0;
+	UINT stride = 0;
+	bool indirect = false;
+	UINT64 lastSubmittedFrame = 0;
+	UINT boundFirstIndex = 0;
+	UINT64 indexDrawHash = 0;
 };
 
-struct IaSelection
+struct IbRangeKey
 {
-	std::map<uint32_t, IaVisit> active;
-	uint32_t selectedHash = 0;
-	size_t selectedPosition = 0;
+	UINT64 allocation = 0;
+	UINT64 allocationGeneration = 0;
+	UINT64 indexByteOffset = 0;
+	UINT format = 0;
+	UINT indexCount = 0;
+	INT baseVertex = 0;
+	UINT firstInstance = 0;
+	UINT instanceCount = 0;
+	auto operator<=>(const IbRangeKey &) const = default;
+};
+
+struct IaHuntKey
+{
+	// Render passes and shader variants can submit the same IA geometry.
+	// Only the buffer and draw arguments participate in range identity.
+	uint32_t buffer = 0;
+	UINT firstIndex = 0;
+	UINT indexCount = 0;
+	INT baseVertex = 0;
+	UINT firstInstance = 0;
+	UINT instanceCount = 0;
+	UINT vertexSlot = 0;
+	uint32_t indexBuffer = 0;
+	bool indexed = false;
+	auto operator<=>(const IaHuntKey &) const = default;
+};
+
+using IaRanges = std::map<IaHuntKey, IaVisit>;
+using IbRanges = std::map<IbRangeKey, IaVisit>;
+
+struct IbBrowseKey
+{
+	IbRangeKey range;
+	UINT viewBytes = 0;
+	bool relative = false;
+	auto operator<=>(const IbBrowseKey &) const = default;
+};
+
+struct IbBrowseEntry
+{
+	IbRangeKey live;
+	IaVisit liveVisit;
+	uint32_t referenceHash = 0;
+	UINT64 drawHash = 0;
+	UINT64 batch = 0;
+	bool moved = false;
+};
+
+struct IbBrowseSlot
+{
+	IbBrowseKey identity;
+	IbRangeKey lastPhysical;
+};
+
+struct IbSelection
+{
+	IbRanges active;
+	std::map<IbBrowseKey, IbBrowseEntry> browse;
+	std::vector<IbBrowseSlot> ordered;
+	size_t position = 0;
+	std::optional<IbBrowseKey> liveCursor;
+	IbRangeKey batchMatch;
+};
+
+struct IbViewFamily
+{
+	UINT64 offset = 0;
+	size_t ranges = 0;
+	bool distinctViews = false;
+};
+
+struct VbSelection
+{
+	std::map<uint32_t, IaRanges> active;
+	IaHuntKey selected;
+	bool rangeSelected = false;
 };
 
 struct HuntIaBuffer
@@ -65,8 +146,9 @@ struct HuntCommandListVisits
 	std::set<UINT64> vs;
 	std::set<UINT64> ps;
 	std::set<UINT64> cs;
-	std::map<uint32_t, uint32_t> ib;
-	std::map<uint32_t, uint32_t> vb;
+	IbRanges ib;
+	IaRanges vb;
+	bool hasIndexedDraw = false;
 };
 
 static SRWLOCK gHuntLock = SRWLOCK_INIT;
@@ -96,12 +178,18 @@ static HuntVisitsShard &HuntVisitsShardFor(ID3D12GraphicsCommandList *commandLis
 static StageSelection gVS;
 static StageSelection gPS;
 static StageSelection gCS;
-static IaSelection gIB;
-static IaSelection gVB;
+static IbSelection gIB;
+static IbRanges gPendingIbRanges;
+static VbSelection gVB;
 static std::atomic<HuntCopyTarget> gSearchTarget{HuntCopyTarget::None};
 static int gPendingDirection = 0; // protected by gHuntLock
+static bool gPendingIaRange = false;
 static UINT64 gPresentFrames = 0;
-static int gBufferHashLifetime = -1;
+static UINT64 gIndexedFrames = 0;
+static bool gIndexedDrawSubmitted = false;
+static constexpr int kDefaultVertexBufferLifetime = 6;
+static int gIndexRangeLifetime = 0;
+static int gVertexBufferLifetime = kDefaultVertexBufferLifetime;
 static UINT64 gLastOverlayStatsFrame = 0;
 
 static HuntIaBuffer MakeIaView(
@@ -153,33 +241,192 @@ static uint32_t IaSelectionHash(const HuntIaBuffer &buffer, uint32_t *viewHash =
 	return selectionHash;
 }
 
-static void ExpireInactiveIaLocked(IaSelection &selection)
+static UINT64 IndexRangeHash(const IbRangeKey &key)
 {
-	// The first Present accounts for the frame that submitted the buffer.
-	const UINT64 retained = static_cast<UINT64>(gBufferHashLifetime) + 1;
-	const size_t removed = std::erase_if(selection.active, [retained](const auto &entry) {
-		return gPresentFrames - entry.second.lastSubmittedPresent > retained;
+	const std::array<UINT64, 8> fields{key.allocation, key.allocationGeneration, key.indexByteOffset, key.format, key.indexCount,
+		static_cast<uint32_t>(key.baseVertex), key.firstInstance, key.instanceCount};
+	return Fnv1a64(fields.data(), sizeof(fields));
+}
+
+static UINT64 VertexRangeHash(const IaHuntKey &key)
+{
+	const std::array<uint32_t, 9> fields{key.buffer, key.firstIndex, key.indexCount,
+		static_cast<uint32_t>(key.baseVertex), key.firstInstance, key.instanceCount,
+		key.vertexSlot, key.indexBuffer, key.indexed ? 1u : 0u};
+	return Fnv1a64(fields.data(), sizeof(fields));
+}
+
+template <class Ranges>
+static void ExpireRangesLocked(Ranges &ranges, UINT64 frame, int lifetime)
+{
+	const UINT64 retained = static_cast<UINT64>(lifetime) + 1;
+	std::erase_if(ranges, [frame, retained](const auto &range) {
+		return frame - range.second.lastSubmittedFrame > retained;
 	});
-	if (!removed || !selection.selectedPosition)
+}
+
+static UINT64 IbViewOffset(const IbRangeKey &key, const IaVisit &visit)
+{
+	const UINT indexBytes = key.format == DXGI_FORMAT_R16_UINT ? 2 : 4;
+	return key.indexByteOffset - static_cast<UINT64>(visit.boundFirstIndex) * indexBytes;
+}
+
+static bool SameIbAllocation(const IbRangeKey &a, const IbRangeKey &b)
+{
+	return a.allocation == b.allocation && a.allocationGeneration == b.allocationGeneration && a.format == b.format;
+}
+
+static bool SameIbViewRange(const IbRangeKey &key, UINT first, UINT bytes,
+	const IbRangeKey &other, const IaVisit &visit)
+{
+	return SameIbAllocation(key, other) && first == visit.boundFirstIndex && bytes == visit.viewBytes &&
+		key.indexCount == other.indexCount && key.baseVertex == other.baseVertex &&
+		key.firstInstance == other.firstInstance && key.instanceCount == other.instanceCount;
+}
+
+static std::array<UINT64, 4> IbViewFamilyKey(const IbRangeKey &key, const IaVisit &visit)
+{
+	return {key.allocation, key.allocationGeneration, key.format, visit.viewBytes};
+}
+
+static void RefreshIbBrowseLocked()
+{
+	std::map<std::array<UINT64, 4>, IbViewFamily> families;
+	for (const auto &[key, visit] : gIB.active) {
+		auto &family = families[IbViewFamilyKey(key, visit)];
+		const auto offset = IbViewOffset(key, visit);
+		if (family.ranges++ == 0)
+			family.offset = offset;
+		else if (family.offset != offset)
+			family.distinctViews = true;
+	}
+
+	for (const auto &[key, visit] : gIB.active) {
+		const auto &family = families.find(IbViewFamilyKey(key, visit))->second;
+		const bool relative = family.ranges > 1 && !family.distinctViews;
+		IbBrowseKey browseKey{key, relative ? visit.viewBytes : 0, relative};
+		if (relative)
+			browseKey.range.indexByteOffset -= family.offset;
+		const auto [found, inserted] = gIB.browse.try_emplace(browseKey);
+		auto &entry = found->second;
+		if (inserted) {
+			entry.referenceHash = visit.viewHash;
+			entry.drawHash = IndexRangeHash(key);
+		} else if (entry.live != key) {
+			entry.moved = true;
+		}
+		entry.live = key;
+		entry.liveVisit = visit;
+		entry.batch = gIndexedFrames;
+	}
+	std::erase_if(gIB.browse, [](const auto &row) { return row.second.batch != gIndexedFrames; });
+}
+
+static const IbBrowseEntry *SelectedIbBrowseLocked(const IbSelection &selection)
+{
+	if (!selection.liveCursor)
+		return nullptr;
+	const auto range = selection.browse.find(*selection.liveCursor);
+	return range == selection.browse.end() ? nullptr : &range->second;
+}
+
+static void RefreshIbCursorLocked(IbSelection &selection)
+{
+	selection.liveCursor.reset();
+	if (selection.ordered.empty())
 		return;
-	const auto selected = selection.active.find(selection.selectedHash);
-	if (selected == selection.active.end()) {
-		selection.selectedHash = 0;
-		selection.selectedPosition = 0;
-	} else {
-		selection.selectedPosition = static_cast<size_t>(std::distance(selection.active.begin(), selected)) + 1;
+	auto &slot = selection.ordered[selection.position];
+	auto match = selection.browse.find(slot.identity);
+	if (match == selection.browse.end()) {
+		// A second view can change how the live list keys this allocation.
+		// Recover the exact physical range without remapping the browse slots.
+		const auto physical = selection.active.find(slot.lastPhysical);
+		if (physical == selection.active.end())
+			return;
+		match = selection.browse.find({physical->first, 0, false});
+		if (match == selection.browse.end()) {
+			auto relative = physical->first;
+			relative.indexByteOffset -= IbViewOffset(physical->first, physical->second);
+			match = selection.browse.find({relative, physical->second.viewBytes, true});
+			if (match == selection.browse.end() || match->second.live != physical->first)
+				return;
+		}
+	}
+	slot.lastPhysical = match->second.live;
+	selection.liveCursor = match->first;
+}
+
+static void ExpireInactiveIaLocked(VbSelection &selection)
+{
+	for (auto group = selection.active.begin(); group != selection.active.end();) {
+		ExpireRangesLocked(group->second, gPresentFrames, gVertexBufferLifetime);
+		group = group->second.empty() ? selection.active.erase(group) : std::next(group);
+	}
+	if (!selection.selected.buffer)
+		return;
+	const auto group = selection.active.find(selection.selected.buffer);
+	if (group == selection.active.end() ||
+		(selection.rangeSelected && !group->second.contains(selection.selected))) {
+		selection.selected = {};
+		selection.rangeSelected = false;
 	}
 }
 
-static void PublishIaVisitsLocked(IaSelection &selection, const std::map<uint32_t, uint32_t> &visits)
+template <class Ranges, class Key>
+static void PublishIaVisitLocked(Ranges &ranges, const Key &key, const IaVisit &visit, UINT64 frame)
 {
-	for (const auto &[selectionHash, viewHash] : visits) {
-		const auto [item, inserted] = selection.active.try_emplace(selectionHash, IaVisit{viewHash, gPresentFrames});
-		item->second.lastSubmittedPresent = gPresentFrames;
-		if (inserted && selection.selectedPosition && selectionHash < selection.selectedHash)
-			++selection.selectedPosition;
-		DX12_PROF_COUNT("Rm.HuntVisitedWrite");
+	const auto item = ranges.try_emplace(key, visit).first;
+	item->second.lastSubmittedFrame = frame;
+	DX12_PROF_COUNT("Rm.HuntVisitedWrite");
+}
+
+static void StageIbVisitsLocked(const IbRanges &visits)
+{
+	for (const auto &[key, visit] : visits) {
+		const auto previous = gIB.active.find(key);
+		if (previous != gIB.active.end()) {
+			auto &published = previous->second;
+			if (published.lastSubmittedFrame == gIndexedFrames)
+				continue;
+			published.lastSubmittedFrame = gIndexedFrames;
+			if (published.viewHash == visit.viewHash && published.boundFirstIndex == visit.boundFirstIndex &&
+				published.viewBytes == visit.viewBytes && published.indirect == visit.indirect)
+				continue;
+		}
+		const auto [entry, inserted] = gPendingIbRanges.try_emplace(key, visit);
+		if (inserted) {
+			entry->second.lastSubmittedFrame = gIndexedFrames;
+			DX12_PROF_COUNT("Rm.HuntVisitedWrite");
+		}
 	}
+}
+
+static void PublishIbBatchLocked()
+{
+	// Readers see either side of this boundary, never the union of two submissions.
+	gIB.active.merge(gPendingIbRanges);
+	for (const auto &[key, visit] : gPendingIbRanges)
+		gIB.active.find(key)->second = visit;
+	gPendingIbRanges.clear();
+	++gIndexedFrames;
+	if (gIndexRangeLifetime >= 0)
+		ExpireRangesLocked(gIB.active, gIndexedFrames, gIndexRangeLifetime);
+	gIB.batchMatch = {};
+	RefreshIbBrowseLocked();
+	for (auto &slot : gIB.ordered) {
+		if (!slot.identity.relative)
+			continue;
+		const auto live = gIB.browse.find(slot.identity);
+		if (live != gIB.browse.end())
+			slot.lastPhysical = live->second.live;
+	}
+	RefreshIbCursorLocked(gIB);
+}
+
+static void PublishIaVisitsLocked(VbSelection &selection, const IaRanges &visits)
+{
+	for (const auto &[key, visit] : visits)
+		PublishIaVisitLocked(selection.active[key.buffer], key, visit, gPresentFrames);
 }
 
 static void SetSearchTargetLocked(HuntCopyTarget target)
@@ -189,9 +436,12 @@ static void SetSearchTargetLocked(HuntCopyTarget target)
 	gVS = StageSelection();
 	gPS = StageSelection();
 	gCS = StageSelection();
-	gIB = IaSelection();
-	gVB = IaSelection();
+	gIB = {};
+	gPendingIbRanges.clear();
+	gVB = {};
 	gPendingDirection = 0;
+	gPendingIaRange = false;
+	gIndexedDrawSubmitted = false;
 	gSearchTarget.store(target, std::memory_order_release);
 }
 
@@ -200,15 +450,64 @@ static size_t DisplayIndexLocked(const StageSelection &stage)
 	return stage.armed && !stage.visited.empty() ? stage.selected + 1 : 0;
 }
 
-static size_t DisplayIndexLocked(const IaSelection &selection)
+static size_t DisplayIndexLocked(const IbSelection &selection)
 {
-	return selection.selectedPosition;
+	return selection.ordered.empty() ? 0 : selection.position + 1;
 }
 
-static uint32_t SelectedIaHashLocked(const IaSelection &selection)
+static size_t DisplayIndexLocked(const VbSelection &selection)
 {
-	auto it = selection.active.find(selection.selectedHash);
-	return it != selection.active.end() ? it->second.viewHash : 0;
+	if (!selection.selected.buffer)
+		return 0;
+	return static_cast<size_t>(std::distance(selection.active.begin(),
+		selection.active.find(selection.selected.buffer))) + 1;
+}
+
+static const IaVisit *SelectedIaVisitLocked(const IbSelection &selection)
+{
+	const auto *entry = SelectedIbBrowseLocked(selection);
+	return entry ? &entry->liveVisit : nullptr;
+}
+
+static size_t DisplayIaCountLocked(const IbSelection &selection)
+{
+	return selection.ordered.empty() ? selection.browse.size() : selection.ordered.size();
+}
+
+static bool HasIaCandidatesLocked(const IbSelection &selection)
+{
+	return !selection.ordered.empty() || !selection.browse.empty();
+}
+
+static size_t DisplayIaCountLocked(const VbSelection &selection)
+{
+	return selection.active.size();
+}
+
+static bool HasIaCandidatesLocked(const VbSelection &selection)
+{
+	return !selection.active.empty();
+}
+
+static const IaVisit *SelectedIaVisitLocked(const VbSelection &selection)
+{
+	const auto group = selection.active.find(selection.selected.buffer);
+	if (group == selection.active.end())
+		return nullptr;
+	const auto &ranges = group->second;
+	return &(selection.rangeSelected ? ranges.find(selection.selected) : ranges.begin())->second;
+}
+
+template <class Selection>
+static uint32_t SelectedIaHashLocked(const Selection &selection)
+{
+	const auto *visit = SelectedIaVisitLocked(selection);
+	return visit ? visit->viewHash : 0;
+}
+
+static size_t DisplayRangeIndexLocked(const VbSelection &selection, const IaRanges &ranges)
+{
+	return static_cast<size_t>(std::distance(ranges.begin(), ranges.find(selection.selected))) + 1;
 }
 
 static void AdvanceStage(StageSelection &stage, HuntCopyTarget target, const char *stageName, int delta)
@@ -255,7 +554,52 @@ static void AdvanceStage(StageSelection &stage, HuntCopyTarget target, const cha
 		stageName, selected, count, static_cast<unsigned long long>(hash));
 }
 
-static void AdvanceIa(IaSelection &selection, HuntCopyTarget target, const char *stageName, int delta)
+template <class Map>
+static auto StepHuntMap(const Map &items, typename Map::const_iterator current, int direction)
+{
+	if (direction < 0)
+		return current == items.begin() ? std::prev(items.end()) : std::prev(current);
+	if (current == items.end() || ++current == items.end())
+		return items.begin();
+	return current;
+}
+
+static void SelectIaLocked(IbSelection &selection, int direction, bool)
+{
+	if (selection.ordered.empty()) {
+		selection.ordered.reserve(selection.browse.size());
+		for (const auto &[key, entry] : selection.browse)
+			selection.ordered.push_back({key, entry.live});
+		selection.position = direction < 0 ? selection.ordered.size() - 1 : 0;
+	} else if (direction < 0) {
+		selection.position = selection.position ? selection.position - 1 : selection.ordered.size() - 1;
+	} else {
+		selection.position = (selection.position + 1) % selection.ordered.size();
+	}
+	RefreshIbCursorLocked(selection);
+	selection.batchMatch = {};
+	gPendingDirection = 0;
+}
+
+static void SelectIaLocked(VbSelection &selection, int direction, bool range)
+{
+	const auto &groups = selection.active;
+	auto group = groups.find(selection.selected.buffer);
+	if (!range || group == groups.end())
+		group = StepHuntMap(groups, group, direction);
+	if (range) {
+		const auto &ranges = group->second;
+		const auto current = selection.rangeSelected ? ranges.find(selection.selected) : ranges.end();
+		selection.selected = StepHuntMap(ranges, current, direction)->first;
+	} else {
+		selection.selected = {group->first};
+	}
+	selection.rangeSelected = range;
+	gPendingDirection = 0;
+}
+
+template <class Selection>
+static void AdvanceIa(Selection &selection, HuntCopyTarget target, const char *stageName, int delta, bool range = false)
 {
 	if (!DX12HuntIsEnabled())
 		return;
@@ -269,25 +613,14 @@ static void AdvanceIa(IaSelection &selection, HuntCopyTarget target, const char 
 		return;
 	}
 	SetSearchTargetLocked(target);
-	if (!selection.active.empty()) {
-		auto it = selection.active.find(selection.selectedHash);
-		if (it == selection.active.end()) {
-			it = delta < 0 ? std::prev(selection.active.end()) : selection.active.begin();
-		} else if (delta < 0) {
-			it = it == selection.active.begin() ? std::prev(selection.active.end()) : std::prev(it);
-		} else {
-			++it;
-			if (it == selection.active.end())
-				it = selection.active.begin();
-		}
-		selection.selectedHash = it->first;
-		selection.selectedPosition = static_cast<size_t>(std::distance(selection.active.begin(), it)) + 1;
-		gPendingDirection = 0;
+	if (HasIaCandidatesLocked(selection)) {
+		SelectIaLocked(selection, delta, range);
 	} else {
 		gPendingDirection = delta;
+		gPendingIaRange = range;
 	}
 	selected = DisplayIndexLocked(selection);
-	count = selection.active.size();
+	count = DisplayIaCountLocked(selection);
 	hash = SelectedIaHashLocked(selection);
 	ReleaseSRWLockExclusive(&gHuntLock);
 	DX12_LOG("DX12HuntSelect",
@@ -304,12 +637,58 @@ static HuntIaBuffer HuntIndexView(const DX12ActiveIaState &ia)
 		static_cast<UINT>(view.Format));
 }
 
+static IbRangeKey MakeIbRangeKey(const HuntIaBuffer &view, UINT firstIndex, UINT indexCount,
+	INT baseVertex, UINT firstInstance, UINT instanceCount)
+{
+	DX12BufferResourceSummary resource;
+	if (!view.valid || (view.format != DXGI_FORMAT_R16_UINT && view.format != DXGI_FORMAT_R32_UINT) ||
+		!DX12ResolveBufferResourceByGpuVa(view.gpuVa, view.size, &resource))
+		return {};
+	const UINT indexBytes = view.format == DXGI_FORMAT_R16_UINT ? 2 : 4;
+	// Different views can bind the same bytes. Normalize StartIndexLocation to the allocation.
+	return {resource.gpuVirtualAddress, resource.resourceGeneration,
+		resource.resourceOffset + static_cast<UINT64>(firstIndex) * indexBytes, view.format,
+		indexCount, baseVertex, firstInstance, instanceCount};
+}
+
+DX12CapturedIbIdentity DX12HuntCaptureIbIdentity(const D3D12_INDEX_BUFFER_VIEW &view,
+	const D3D12_DRAW_INDEXED_ARGUMENTS &draw)
+{
+	const auto ia = MakeIaView("IB", 0, view.BufferLocation, view.SizeInBytes, 0, view.Format);
+	const auto key = MakeIbRangeKey(ia, draw.StartIndexLocation, draw.IndexCountPerInstance,
+		draw.BaseVertexLocation, draw.StartInstanceLocation, draw.InstanceCount);
+	if (!key.allocation)
+		return {};
+	DX12CapturedIbIdentity result{IndexRangeHash(key), 0};
+	AcquireSRWLockShared(&gHuntLock);
+	auto entry = gIB.browse.find({key, 0, false});
+	if (entry == gIB.browse.end()) {
+		auto relative = key;
+		relative.indexByteOffset = UINT64{draw.StartIndexLocation} * (view.Format == DXGI_FORMAT_R16_UINT ? 2 : 4);
+		entry = gIB.browse.find({relative, view.SizeInBytes, true});
+	}
+	if (entry != gIB.browse.end())
+		result = {entry->second.drawHash, entry->second.referenceHash};
+	ReleaseSRWLockShared(&gHuntLock);
+	return result;
+}
+
 static HuntIaBuffer HuntVertexView(const DX12ActiveIaState &ia, UINT slot)
 {
 	if (!ia.hasVertexBuffer[slot])
 		return {};
 	const auto &view = ia.vertexBuffers[slot];
 	return MakeIaView("VB", slot, view.BufferLocation, view.SizeInBytes, view.StrideInBytes, 0);
+}
+
+static bool CanContributeColor(const DX12SimulateContext &state)
+{
+	if (!DX12PipelineMayDrawColor(state.pipelineState))
+		return false;
+	if (!state.scissorRectCount)
+		return true;
+	return std::any_of(state.scissorRects, state.scissorRects + state.scissorRectCount,
+		[](const D3D12_RECT &rect) { return rect.left < rect.right && rect.top < rect.bottom; });
 }
 
 
@@ -388,7 +767,7 @@ void DX12HuntObservePipelineState(ID3D12PipelineState *pipelineState)
 void DX12HuntRecordDraw(
 	ID3D12GraphicsCommandList *commandList, bool indexed,
 	UINT vertexCount, UINT indexCount, UINT firstVertex, UINT firstIndex,
-	INT baseVertex)
+	INT baseVertex, UINT firstInstance, UINT instanceCount, bool indirect)
 {
 	const auto target = gSearchTarget.load(std::memory_order_acquire);
 	if (!DX12HuntIsEnabled() || !commandList ||
@@ -402,43 +781,78 @@ void DX12HuntRecordDraw(
 		return;
 
 	UINT64 shaderHash = 0;
-	uint32_t ibSelection = 0;
-	uint32_t ibHash = 0;
-	std::array<std::pair<uint32_t, uint32_t>, ARRAYSIZE(runtimeState->ia.vertexBuffers)> vbHashes;
+	IbRangeKey ibSelection;
+	IaVisit ibVisit;
+	std::array<std::pair<IaHuntKey, IaVisit>, ARRAYSIZE(runtimeState->ia.vertexBuffers)> vbHashes;
 	UINT vbCount = 0;
 	if (target == HuntCopyTarget::IB) {
-		ibSelection = IaSelectionHash(HuntIndexView(runtimeState->ia), &ibHash);
+		if (!indexCount || !instanceCount)
+			return;
+		if (CanContributeColor(*runtimeState)) {
+			const auto view = HuntIndexView(runtimeState->ia);
+			ibSelection = MakeIbRangeKey(view, firstIndex, indexCount, baseVertex, firstInstance, instanceCount);
+			if (ibSelection.allocation) {
+				ibVisit.viewHash = DX12HashIaBufferContentView(view.gpuVa, view.size, 0, view.format, 0);
+				ibVisit.format = view.format;
+				ibVisit.viewBytes = view.size;
+				ibVisit.indirect = indirect;
+				ibVisit.boundFirstIndex = firstIndex;
+			}
+		}
 	} else if (target == HuntCopyTarget::VB) {
+		if (!(indexed ? indexCount : vertexCount) || !instanceCount || !CanContributeColor(*runtimeState))
+			return;
+		const auto indexView = HuntIndexView(runtimeState->ia);
+		const uint32_t index = indexed ? IaSelectionHash(indexView) : 0;
+		const auto indexRange = indexed ? MakeIbRangeKey(indexView, firstIndex, indexCount,
+			baseVertex, firstInstance, instanceCount) : IbRangeKey{};
+		const UINT64 indexDrawHash = indexRange.allocation ? IndexRangeHash(indexRange) : 0;
 		for (UINT slot = 0; slot < ARRAYSIZE(runtimeState->ia.vertexBuffers); ++slot) {
 			if (!runtimeState->ia.hasVertexBuffer[slot])
 				continue;
-			uint32_t hash = 0;
-			const uint32_t selection = IaSelectionHash(HuntVertexView(runtimeState->ia, slot), &hash);
-			if (hash)
-				vbHashes[vbCount++] = {selection, hash};
+			IaVisit visit;
+			const auto view = HuntVertexView(runtimeState->ia, slot);
+			visit.viewBytes = view.size;
+			visit.stride = view.stride;
+			visit.indirect = indirect;
+			visit.indexDrawHash = indexDrawHash;
+			const uint32_t selection = IaSelectionHash(view, &visit.viewHash);
+			if (visit.viewHash) {
+				const IaHuntKey key{selection, indexed ? firstIndex : firstVertex, indexed ? indexCount : vertexCount,
+					baseVertex, firstInstance, instanceCount, slot, index, indexed};
+				vbHashes[vbCount++] = {key, visit};
+			}
 		}
 	} else {
 		DX12PsoShaderInfo info = {};
 		if (runtimeState->pipelineState && DX12GetPipelineStateShaderInfo(runtimeState->pipelineState, &info))
 			shaderHash = target == HuntCopyTarget::VS ? (info.hasVS ? info.vs : 0) : (info.hasPS ? info.ps : 0);
 	}
-	if (!shaderHash && !ibHash && !vbCount)
+	if (!shaderHash && target != HuntCopyTarget::IB && !vbCount)
 		return;
 
 	HuntVisitsShard &shard = HuntVisitsShardFor(commandList);
 	AcquireSRWLockExclusive(&shard.lock);
 	if (DX12HuntIsEnabled() && gSearchTarget.load(std::memory_order_acquire) == target) {
 		HuntCommandListVisits &visits = shard.entries[commandList];
+		if (target == HuntCopyTarget::IB)
+			visits.hasIndexedDraw = true;
 		if (shaderHash)
 			(target == HuntCopyTarget::VS ? visits.vs : visits.ps).insert(shaderHash);
-		if (ibHash)
-			visits.ib.try_emplace(ibSelection, ibHash);
+		if (ibSelection.allocation)
+			visits.ib.try_emplace(ibSelection, ibVisit);
 		for (UINT i = 0; i < vbCount; ++i) {
 			const auto &[selection, hash] = vbHashes[i];
 			visits.vb.try_emplace(selection, hash);
 		}
 	}
 	ReleaseSRWLockExclusive(&shard.lock);
+}
+
+bool DX12HuntIsSearchingDrawRanges()
+{
+	const auto target = gSearchTarget.load(std::memory_order_relaxed);
+	return DX12HuntIsEnabled() && (target == HuntCopyTarget::IB || target == HuntCopyTarget::VB);
 }
 
 void DX12HuntPublishCommandList(ID3D12GraphicsCommandList *commandList)
@@ -470,7 +884,10 @@ void DX12HuntPublishCommandList(ID3D12GraphicsCommandList *commandList)
 		case HuntCopyTarget::CS:
 			for (UINT64 hash : visits.cs) AddVisitedLocked(gCS, hash);
 			break;
-		case HuntCopyTarget::IB: PublishIaVisitsLocked(gIB, visits.ib); break;
+		case HuntCopyTarget::IB:
+			gIndexedDrawSubmitted |= visits.hasIndexedDraw;
+			StageIbVisitsLocked(visits.ib);
+			break;
 		case HuntCopyTarget::VB: PublishIaVisitsLocked(gVB, visits.vb); break;
 		default: break;
 		}
@@ -504,7 +921,7 @@ void DX12HuntRecordDispatch(ID3D12GraphicsCommandList *commandList)
 bool DX12HuntShouldSkipDraw(
 	ID3D12GraphicsCommandList *commandList, bool indexed,
 	UINT vertexCount, UINT indexCount, UINT firstVertex, UINT firstIndex,
-	INT baseVertex)
+	INT baseVertex, UINT firstInstance, UINT instanceCount)
 {
 	const auto target = gSearchTarget.load(std::memory_order_acquire);
 	if (!commandList || !DX12HuntIsEnabled() || target == HuntCopyTarget::None ||
@@ -512,33 +929,74 @@ bool DX12HuntShouldSkipDraw(
 		return false;
 
 	UINT64 selected = 0;
+	IbRangeKey selectedIb;
+	IbBrowseKey browseIb;
+	IaVisit browseVisit;
+	bool followsIbView = false;
+	IaHuntKey selectedIa;
+	bool rangeSelected = false;
 	AcquireSRWLockShared(&gHuntLock);
 	if (DX12HuntIsEnabled() && gSearchTarget.load(std::memory_order_relaxed) == target) {
 		switch (target) {
 		case HuntCopyTarget::VS: selected = gVS.armed ? SelectedHashLocked(gVS) : 0; break;
 		case HuntCopyTarget::PS: selected = gPS.armed ? SelectedHashLocked(gPS) : 0; break;
-		case HuntCopyTarget::IB: selected = gIB.selectedHash; break;
-		case HuntCopyTarget::VB: selected = gVB.selectedHash; break;
+		case HuntCopyTarget::IB:
+			if (const auto *entry = SelectedIbBrowseLocked(gIB)) {
+				selectedIb = entry->live;
+				browseIb = *gIB.liveCursor;
+				followsIbView = browseIb.relative && entry->moved;
+				browseVisit = entry->liveVisit;
+			}
+			break;
+		case HuntCopyTarget::VB: selectedIa = gVB.selected; rangeSelected = gVB.rangeSelected; break;
 		default: break;
 		}
 	}
 	ReleaseSRWLockShared(&gHuntLock);
-	if (!selected)
+	if (!selected && !selectedIb.allocation && !selectedIa.buffer)
 		return false;
 
 	const DX12SimulateContext *runtimeState =
 		DX12CommandListRuntime::GetStatePtrFast(commandList);
 	if (!runtimeState)
 		return false;
-	if (target == HuntCopyTarget::IB)
-		return IaSelectionHash(HuntIndexView(runtimeState->ia)) == selected;
-	if (target == HuntCopyTarget::VB) {
-		for (UINT slot = 0; slot < ARRAYSIZE(runtimeState->ia.vertexBuffers); ++slot) {
-			if (runtimeState->ia.hasVertexBuffer[slot] &&
-				IaSelectionHash(HuntVertexView(runtimeState->ia, slot)) == selected)
-				return true;
+	if (target == HuntCopyTarget::IB) {
+		const auto view = HuntIndexView(runtimeState->ia);
+		const auto range = MakeIbRangeKey(view, firstIndex, indexCount, baseVertex, firstInstance, instanceCount);
+		if (!followsIbView)
+			return range == selectedIb;
+		const bool matches = range == selectedIb || SameIbViewRange(range, firstIndex, view.size, browseIb.range, browseVisit);
+		if (!matches)
+			return false;
+		AcquireSRWLockExclusive(&gHuntLock);
+		bool skip = false;
+		if (DX12HuntIsEnabled() && gSearchTarget.load(std::memory_order_relaxed) == target &&
+			gIB.liveCursor == browseIb) {
+			// A streaming view may move again before the next Present. Claim at
+			// most one exact range for this selection during a submission batch.
+			if (!gIB.batchMatch.allocation)
+				gIB.batchMatch = range;
+			skip = gIB.batchMatch == range;
 		}
-		return false;
+		ReleaseSRWLockExclusive(&gHuntLock);
+		return skip;
+	}
+	if (target == HuntCopyTarget::VB) {
+		if (!rangeSelected) {
+			for (UINT slot = 0; slot < ARRAYSIZE(runtimeState->ia.vertexBuffers); ++slot) {
+				if (runtimeState->ia.hasVertexBuffer[slot] &&
+					IaSelectionHash(HuntVertexView(runtimeState->ia, slot)) == selectedIa.buffer)
+					return true;
+			}
+			return false;
+		}
+		const UINT slot = selectedIa.vertexSlot;
+		if (slot >= ARRAYSIZE(runtimeState->ia.vertexBuffers) || !runtimeState->ia.hasVertexBuffer[slot])
+			return false;
+		const uint32_t index = indexed ? IaSelectionHash(HuntIndexView(runtimeState->ia)) : 0;
+		return selectedIa == IaHuntKey{IaSelectionHash(HuntVertexView(runtimeState->ia, slot)),
+			indexed ? firstIndex : firstVertex, indexed ? indexCount : vertexCount,
+			baseVertex, firstInstance, instanceCount, slot, index, indexed};
 	}
 	return PsoShouldSkip(runtimeState->pipelineState, false,
 		target == HuntCopyTarget::VS ? selected : 0,
@@ -602,9 +1060,12 @@ static void SetHuntingModeLocked(unsigned next)
 		gVS = StageSelection();
 		gPS = StageSelection();
 		gCS = StageSelection();
-		gIB = IaSelection();
-		gVB = IaSelection();
+		gIB = {};
+		gPendingIbRanges.clear();
+		gVB = {};
 		gPendingDirection = 0;
+		gPendingIaRange = false;
+		gIndexedDrawSubmitted = false;
 		gSearchTarget.store(HuntCopyTarget::None, std::memory_order_release);
 		gLastOverlayStatsFrame = gPresentFrames;
 		ReleaseSRWLockExclusive(&gHuntLock);
@@ -636,11 +1097,12 @@ void DX12HuntToggle()
 		SetHuntingModeLocked(migoto::ToggledHuntingMode(DX12HuntGetMode()));
 }
 
-void DX12HuntApplyConfiguration(std::optional<unsigned> configured, int bufferHashLifetime)
+void DX12HuntApplyConfiguration(std::optional<unsigned> configured, std::optional<int> bufferHashLifetime)
 {
 	std::lock_guard lock(gHuntingModeMutex);
 	AcquireSRWLockExclusive(&gHuntLock);
-	gBufferHashLifetime = bufferHashLifetime;
+	gIndexRangeLifetime = bufferHashLifetime.value_or(0);
+	gVertexBufferLifetime = bufferHashLifetime.value_or(kDefaultVertexBufferLifetime);
 	ReleaseSRWLockExclusive(&gHuntLock);
 	gHuntingKeysEnabled = !configured || *configured != HUNTING_MODE_DISABLED;
 	SetHuntingModeLocked(migoto::LoadedHuntingMode(configured.value_or(DX12HuntGetMode())));
@@ -657,14 +1119,11 @@ static void FinishPendingHuntSelection(StageSelection &stage)
 	gPendingDirection = 0;
 }
 
-static void FinishPendingHuntSelection(IaSelection &selection)
+template <class Selection>
+static void FinishPendingHuntSelection(Selection &selection)
 {
-	if (selection.active.empty())
-		return;
-	const auto it = gPendingDirection < 0 ? std::prev(selection.active.end()) : selection.active.begin();
-	selection.selectedHash = it->first;
-	selection.selectedPosition = gPendingDirection < 0 ? selection.active.size() : 1;
-	gPendingDirection = 0;
+	if (HasIaCandidatesLocked(selection))
+		SelectIaLocked(selection, gPendingDirection, gPendingIaRange);
 }
 
 void DX12HuntOnPresent()
@@ -678,10 +1137,11 @@ void DX12HuntOnPresent()
 	bool shouldLog = false;
 	AcquireSRWLockExclusive(&gHuntLock);
 	gPresentFrames++;
-	if (gBufferHashLifetime >= 0) {
-		ExpireInactiveIaLocked(gIB);
+	// Generated or duplicate Presents without indexed submissions keep the last list.
+	if (std::exchange(gIndexedDrawSubmitted, false))
+		PublishIbBatchLocked();
+	if (gVertexBufferLifetime >= 0)
 		ExpireInactiveIaLocked(gVB);
-	}
 	if (gPendingDirection) {
 		switch (gSearchTarget.load(std::memory_order_relaxed)) {
 		case HuntCopyTarget::VS: FinishPendingHuntSelection(gVS); break;
@@ -716,6 +1176,10 @@ void DX12HuntPreviousIB() { AdvanceIa(gIB, HuntCopyTarget::IB, "IB", -1); }
 void DX12HuntNextIB() { AdvanceIa(gIB, HuntCopyTarget::IB, "IB", 1); }
 void DX12HuntPreviousVB() { AdvanceIa(gVB, HuntCopyTarget::VB, "VB", -1); }
 void DX12HuntNextVB() { AdvanceIa(gVB, HuntCopyTarget::VB, "VB", 1); }
+void DX12HuntPreviousIBRange() { DX12HuntPreviousIB(); }
+void DX12HuntNextIBRange() { DX12HuntNextIB(); }
+void DX12HuntPreviousVBRange() { AdvanceIa(gVB, HuntCopyTarget::VB, "VB", -1, true); }
+void DX12HuntNextVBRange() { AdvanceIa(gVB, HuntCopyTarget::VB, "VB", 1, true); }
 
 static bool CopyWideTextToClipboard(const wchar_t *text)
 {
@@ -790,11 +1254,11 @@ void DX12HuntCopySelectedHash(HuntCopyTarget target)
 				static_cast<unsigned long long>(SelectedHashLocked(gCS)));
 		break;
 	case HuntCopyTarget::IB:
-		if (gIB.selectedHash)
+		if (SelectedIbBrowseLocked(gIB))
 			swprintf_s(text, L"%08x", SelectedIaHashLocked(gIB));
 		break;
 	case HuntCopyTarget::VB:
-		if (gVB.selectedHash)
+		if (gVB.selected.buffer)
 			swprintf_s(text, L"%08x", SelectedIaHashLocked(gVB));
 		break;
 	default:
@@ -839,23 +1303,21 @@ void DX12HuntComposeOverlayText(wchar_t *buffer, size_t bufferCount)
 	const UINT64 vs = SelectedHashLocked(gVS);
 	const UINT64 ps = SelectedHashLocked(gPS);
 	const UINT64 cs = SelectedHashLocked(gCS);
-	const uint32_t ib = SelectedIaHashLocked(gIB);
 	const uint32_t vb = SelectedIaHashLocked(gVB);
 
-	// Line 1: per-category position/total (DX11 top line). A zero position
-	// means the category is visited but not armed.
+	// The IB count and position describe the current browse pass.
 	size_t offset = 0;
 	offset += swprintf_s(buffer + offset, bufferCount - offset,
 		L"VS:%zu/%zu  PS:%zu/%zu  CS:%zu/%zu  IB:%zu/%zu  VB:%zu/%zu",
 		DisplayIndexLocked(gVS), gVS.visited.size(),
 		DisplayIndexLocked(gPS), gPS.visited.size(),
 		DisplayIndexLocked(gCS), gCS.visited.size(),
-		DisplayIndexLocked(gIB), gIB.active.size(),
+		DisplayIndexLocked(gIB), DisplayIaCountLocked(gIB),
 		DisplayIndexLocked(gVB), gVB.active.size());
 
 	// Line 2: the armed selections with their hashes (DX11 info lines).
-	bool anyArmed = gVS.armed || gPS.armed || gCS.armed ||
-		gIB.selectedHash || gVB.selectedHash;
+	const auto *ib = SelectedIbBrowseLocked(gIB);
+	bool anyArmed = gVS.armed || gPS.armed || gCS.armed || !gIB.ordered.empty() || gVB.selected.buffer;
 	if (anyArmed) {
 		offset += swprintf_s(buffer + offset, bufferCount - offset, L"\n");
 		bool first = true;
@@ -876,14 +1338,49 @@ void DX12HuntComposeOverlayText(wchar_t *buffer, size_t bufferCount)
 				static_cast<unsigned long long>(cs));
 			first = false;
 		}
-		if (gIB.selectedHash) {
+		if (ib) {
+			const auto &browse = *gIB.liveCursor;
+			const auto &key = ib->live;
+			const auto &visit = ib->liveVisit;
 			offset += swprintf_s(buffer + offset, bufferCount - offset,
-				L"%lsIB %08x", first ? L"" : L"   ", ib);
+				L"%lsIB %08x  Draw %016llx\nFirstIndex %u  IndexCount %u  BaseVertex %d"
+				L"\nFirstInstance %u  InstanceCount %u\nIndexFormat %u  IBViewBytes %u  %ls",
+				first ? L"" : L"   ", ib->referenceHash, static_cast<unsigned long long>(ib->drawHash),
+				visit.boundFirstIndex, key.indexCount, key.baseVertex, key.firstInstance, key.instanceCount,
+				visit.format, visit.viewBytes, visit.indirect ? L"Indirect" : L"Direct");
+			offset += swprintf_s(buffer + offset, bufferCount - offset, L"\n%ls %llu",
+				browse.relative ? L"ViewIndexByteOffset" : L"IndexByteOffset",
+				static_cast<unsigned long long>(browse.range.indexByteOffset));
+			first = false;
+		} else if (!gIB.ordered.empty()) {
+			offset += swprintf_s(buffer + offset, bufferCount - offset,
+				L"%lsIB selection not submitted", first ? L"" : L"   ");
 			first = false;
 		}
-		if (gVB.selectedHash) {
+		if (const auto *visit = SelectedIaVisitLocked(gVB)) {
+			const auto &key = gVB.selected;
+			const auto &ranges = gVB.active.find(key.buffer)->second;
 			offset += swprintf_s(buffer + offset, bufferCount - offset,
 				L"%lsVB %08x", first ? L"" : L"   ", vb);
+			if (gVB.rangeSelected) {
+				offset += swprintf_s(buffer + offset, bufferCount - offset,
+					L"\nRange %zu/%zu  %016llx  Slot %u", DisplayRangeIndexLocked(gVB, ranges), ranges.size(),
+					static_cast<unsigned long long>(VertexRangeHash(key)), key.vertexSlot);
+				if (key.indexed) {
+					offset += swprintf_s(buffer + offset, bufferCount - offset,
+						L"\nDraw %016llx  FirstIndex %u  IndexCount %u  BaseVertex %d",
+						static_cast<unsigned long long>(visit->indexDrawHash), key.firstIndex, key.indexCount, key.baseVertex);
+				} else {
+					offset += swprintf_s(buffer + offset, bufferCount - offset,
+						L"\nFirstVertex %u  VertexCount %u", key.firstIndex, key.indexCount);
+				}
+				offset += swprintf_s(buffer + offset, bufferCount - offset,
+					L"\nFirstInstance %u  InstanceCount %u\nStride %u  VBViewBytes %u  %ls",
+					key.firstInstance, key.instanceCount, visit->stride, visit->viewBytes,
+					visit->indirect ? L"Indirect" : L"Direct");
+			} else {
+				offset += swprintf_s(buffer + offset, bufferCount - offset, L"  Ranges %zu (Ctrl+Num/ *)", ranges.size());
+			}
 		}
 	}
 	ReleaseSRWLockShared(&gHuntLock);

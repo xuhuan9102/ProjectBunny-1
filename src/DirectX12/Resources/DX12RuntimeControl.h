@@ -217,9 +217,9 @@ public:
 		keys.ReadInputSettings(ini, warnings, true);
 		const auto hunting = keys.configuredMode;
 		DX12HuntingHotkeys::Instance().Install(std::move(keys), DX12HuntingHotkeys::KeyDown);
-		int hashLifetime = -1;
-		ini.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &hashLifetime);
-		DX12HuntApplyConfiguration(hunting, hashLifetime);
+		int hashLifetime = 0;
+		const bool configuredLifetime = ini.GetInt(L"Hunting", L"overlay_buffer_hash_lifetime", &hashLifetime);
+		DX12HuntApplyConfiguration(hunting, configuredLifetime ? std::optional(hashLifetime) : std::nullopt);
 		for (const auto &warning : warnings)
 			DX12_LOG("DX12HuntingHudOnly", "warning=%S", warning.c_str());
 		DX12HotPathState::Update();
@@ -320,6 +320,14 @@ public:
 				DX12HuntPreviousVB();
 			if (HasAction(actions, DX12UiActionBits::HuntNextVB))
 				DX12HuntNextVB();
+			if (HasAction(actions, DX12UiActionBits::HuntPreviousIBRange))
+				DX12HuntPreviousIBRange();
+			if (HasAction(actions, DX12UiActionBits::HuntNextIBRange))
+				DX12HuntNextIBRange();
+			if (HasAction(actions, DX12UiActionBits::HuntPreviousVBRange))
+				DX12HuntPreviousVBRange();
+			if (HasAction(actions, DX12UiActionBits::HuntNextVBRange))
+				DX12HuntNextVBRange();
 			if (HasAction(actions, DX12UiActionBits::HuntMarkVS))
 				DX12HuntCopySelectedHash(HuntCopyTarget::VS);
 			if (HasAction(actions, DX12UiActionBits::HuntMarkPS))

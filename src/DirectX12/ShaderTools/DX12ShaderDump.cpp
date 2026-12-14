@@ -1255,6 +1255,7 @@ bool DX12RecordGraphicsPipelineState(
 	DX12RecordPsoRootSignature(psoIndex, pso.kind.c_str(), pipelineState, desc->pRootSignature);
 	RecordShaderLocked(desc->VS, "vs", psoIndex, pso, info);
 	RecordShaderLocked(desc->PS, "ps", psoIndex, pso, info);
+	info.mayDrawColor = info.hasPS && desc->NumRenderTargets != 0;
 	RecordShaderLocked(desc->DS, "ds", psoIndex, pso, info, &extra);
 	RecordShaderLocked(desc->HS, "hs", psoIndex, pso, info, &extra);
 	RecordShaderLocked(desc->GS, "gs", psoIndex, pso, info, &extra);
@@ -1342,6 +1343,7 @@ void DX12RecordPipelineStateStream(
 	ID3D12RootSignature *rootSignature = nullptr;
 	D3D12_INPUT_LAYOUT_DESC inputLayout = {};
 	bool hasInputLayout = false;
+	UINT colorTargets = 0;
 
 	while (offset < desc->SizeInBytes) {
 		dx12stream::Subobject item;
@@ -1365,11 +1367,15 @@ void DX12RecordPipelineStateStream(
 		} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) {
 			inputLayout = *reinterpret_cast<const D3D12_INPUT_LAYOUT_DESC*>(stream + payloadOffset);
 			hasInputLayout = true;
+		} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) {
+			colorTargets = reinterpret_cast<const D3D12_RT_FORMAT_ARRAY*>(stream + payloadOffset)->NumRenderTargets;
 		}
 
 		offset = item.next;
 	}
 
+	if (offset == desc->SizeInBytes)
+		info.mayDrawColor = info.hasPS && colorTargets != 0;
 	info.extraGraphics = std::move(extra);
 	shadersInPso = pso.shaders.size();
 	DX12RecordPsoRootSignature(psoIndex, pso.kind.c_str(), pipelineState, rootSignature);
@@ -1444,6 +1450,17 @@ bool DX12GetPipelineStateShaderInfo(ID3D12PipelineState *pipelineState, DX12PsoS
 	*info = it->second;
 	ReleaseSRWLockShared(&gDumpLock);
 	return true;
+}
+
+bool DX12PipelineMayDrawColor(ID3D12PipelineState *pipelineState)
+{
+	if (!pipelineState)
+		return true;
+	AcquireSRWLockShared(&gDumpLock);
+	const auto it = gPsoShaderInfo.find(pipelineState);
+	const bool mayDrawColor = it == gPsoShaderInfo.end() || it->second.mayDrawColor;
+	ReleaseSRWLockShared(&gDumpLock);
+	return mayDrawColor;
 }
 
 bool DX12GetPsoShaderSummary(UINT64 psoIndex, DX12PsoShaderSummary *summary)

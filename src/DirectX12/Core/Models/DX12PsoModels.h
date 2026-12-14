@@ -45,6 +45,7 @@ public:
 	bool hasVS = false;
 	bool hasPS = false;
 	bool hasCS = false;
+	bool mayDrawColor = true;
 	UINT64 vs = 0;
 	UINT64 ps = 0;
 	UINT64 cs = 0;
