@@ -3,6 +3,8 @@
 #include <wrl/implements.h>
 #include <atomic>
 #include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace DX12SubmittedTextureLayouts {
@@ -88,6 +90,64 @@ struct Texture final : PrivateObject {
 			!range.FirstPlane && planeCount && range.NumPlanes == planeCount;
 	}
 };
+
+struct TextureRegistry {
+	std::shared_mutex lock;
+	std::unordered_map<ID3D12Resource *, Texture *> entries;
+};
+
+TextureRegistry &RegisteredTextures()
+{
+	// A D3D12 private-data owner can be released during process teardown,
+	// after ordinary static objects in this module have been destroyed.
+	static auto *const registry = new TextureRegistry;
+	return *registry;
+}
+
+// The native resource owns this registration. A command-list journal can keep
+// the texture history alive without keeping its pointer registered after release.
+struct TextureIdentity final : PrivateObject {
+	ID3D12Resource *resource = nullptr;
+	ComPtr<Texture> history;
+
+	~TextureIdentity()
+	{
+		auto &registry = RegisteredTextures();
+		std::unique_lock lock(registry.lock);
+		const auto it = registry.entries.find(resource);
+		if (it != registry.entries.end() && it->second == history.Get())
+			registry.entries.erase(it);
+	}
+};
+
+ComPtr<Texture> FindTexture(ID3D12Resource *resource)
+{
+	if (!resource)
+		return {};
+	auto &registry = RegisteredTextures();
+	std::shared_lock lock(registry.lock);
+	const auto it = registry.entries.find(resource);
+	return it == registry.entries.end() ? ComPtr<Texture>{} : ComPtr<Texture>{it->second};
+}
+
+bool RegisterTexture(ID3D12Resource *resource, const ComPtr<Texture> &texture)
+{
+	auto identity = Make<TextureIdentity>();
+	if (!identity || !texture) {
+		lostIdentity.store(true, std::memory_order_release);
+		return false;
+	}
+	identity->resource = resource;
+	identity->history = texture;
+	if (FAILED(resource->SetPrivateDataInterface(textureKey, identity.Get()))) {
+		lostIdentity.store(true, std::memory_order_release);
+		return false;
+	}
+	auto &registry = RegisteredTextures();
+	std::unique_lock lock(registry.lock);
+	registry.entries.insert_or_assign(resource, texture.Get());
+	return true;
+}
 
 struct Change {
 	ComPtr<Texture> texture;
@@ -203,7 +263,7 @@ void QueueUse::Observe() const
 
 bool HasTextureHistory(ID3D12Resource *resource)
 {
-	return hasEnhancedTextures.load(std::memory_order_acquire) && Get<Texture>(resource, textureKey);
+	return hasEnhancedTextures.load(std::memory_order_acquire) && FindTexture(resource);
 }
 
 bool NeedsSubmission(ID3D12CommandQueue *queue)
@@ -234,7 +294,7 @@ State SubmissionScope::Lookup(ID3D12CommandQueue *queue, ID3D12Resource *resourc
 	const auto stamp = Get<QueueIdentity>(queue, queueKey);
 	if (stamp && stamp->device && !stamp->device->enhanced.load(std::memory_order_acquire))
 		return {Kind::Untracked};
-	const auto texture = Get<Texture>(resource, textureKey);
+	const auto texture = FindTexture(resource);
 	if (!texture)
 		return stamp && stamp->device && !stamp->device->foreignList ? State{Kind::Untracked} : State{};
 	if (!stamp || !stamp->device || stamp->device->multipleQueues || stamp->device->firstQueue != stamp->id ||
@@ -406,9 +466,11 @@ void Created(IUnknown *createdObject, const D3D12_RESOURCE_DESC &desc, D3D12_BAR
 		return;
 	}
 	auto *resource = physical.Get();
-	auto texture = Install<Texture>(resource, textureKey);
-	if (!texture)
+	auto texture = Make<Texture>();
+	if (!texture) {
+		lostIdentity.store(true, std::memory_order_release);
 		return;
+	}
 	texture->device = History(resource);
 	if (texture->device)
 		texture->device->enhanced.store(true, std::memory_order_release);
@@ -430,6 +492,7 @@ void Created(IUnknown *createdObject, const D3D12_RESOURCE_DESC &desc, D3D12_BAR
 			SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &info, sizeof(info))))
 			texture->planeCount = info.PlaneCount;
 	}
+	RegisterTexture(resource, texture);
 }
 
 void Recording::Attach(ID3D12GraphicsCommandList *list)
@@ -475,7 +538,7 @@ void Recording::Legacy(UINT count, const D3D12_RESOURCE_BARRIER *barriers)
 		const auto &barrier = barriers[i];
 		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
 			const auto &transition = barrier.Transition;
-			auto texture = Get<Texture>(transition.pResource, textureKey);
+			auto texture = FindTexture(transition.pResource);
 			if (!texture)
 				continue;
 			const bool whole = transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
@@ -489,7 +552,7 @@ void Recording::Legacy(UINT count, const D3D12_RESOURCE_BARRIER *barriers)
 				batch->Add({}, {});
 			} else {
 				for (auto *resource : {barrier.Aliasing.pResourceBefore, barrier.Aliasing.pResourceAfter})
-					if (auto texture = Get<Texture>(resource, textureKey))
+					if (auto texture = FindTexture(resource))
 						batch->Add(std::move(texture), {});
 			}
 		}
@@ -512,13 +575,16 @@ void Recording::Enhanced(UINT count, const D3D12_BARRIER_GROUP *groups)
 			const auto &barrier = group.pTextureBarriers[i];
 			if (!barrier.pResource)
 				continue;
-			auto texture = Get<Texture>(barrier.pResource, textureKey);
+			auto texture = FindTexture(barrier.pResource);
 			if (!texture) {
 				// Without creation provenance we cannot rule out heap aliasing or external access.
 				std::lock_guard guard(submitLock);
-				texture = Get<Texture>(barrier.pResource, textureKey);
-				if (!texture)
-					texture = Install<Texture>(barrier.pResource, textureKey);
+				texture = FindTexture(barrier.pResource);
+				if (!texture) {
+					texture = Make<Texture>();
+					if (!RegisterTexture(barrier.pResource, texture))
+						continue;
+				}
 			}
 			if (!texture)
 				continue;

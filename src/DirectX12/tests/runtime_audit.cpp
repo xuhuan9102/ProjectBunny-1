@@ -2735,6 +2735,156 @@ void TestFrameAnalysisDdsArray(ID3D12Device *device)
 	std::filesystem::remove(dir);
 }
 
+void TestFrameAnalysisDdsVolume(ID3D12Device *device)
+{
+	D3D12_RESOURCE_DESC desc{};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+	desc.Width = 4;
+	desc.Height = 3;
+	desc.DepthOrArraySize = 5;
+	desc.MipLevels = 3;
+	desc.Format = DXGI_FORMAT_R8_UNORM;
+	desc.SampleDesc.Count = 1;
+	const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+		D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+	ComPtr<ID3D12Resource> texture;
+	Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)));
+	DX12FrameResourceBinding binding;
+	binding.drawId = 1;
+	binding.bindSpace = "graphics_cbv_srv_uav";
+	binding.hasDescriptor = true;
+	binding.descriptor.kind = "SRV";
+	binding.descriptor.resource = texture.Get();
+	binding.descriptor.resourceDesc = desc;
+	binding.descriptor.hasResourceDesc = true;
+	DumpTask task;
+	task.dumpMipmaps = true;
+	Require(DX12ResourceDumpPrepare::FillDescriptorDumpTask(device, binding, &task) &&
+		task.textureLayouts.size() == desc.MipLevels && task.textureLayouts.front().Footprint.Depth == 5,
+		"a 3D capture records one subresource per mip with all depth slices");
+	const auto upload = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, task.copyBytes);
+	const auto readback = Buffer(device, D3D12_HEAP_TYPE_READBACK, task.copyBytes);
+	unsigned char *bytes = nullptr;
+	Check(upload->Map(0, nullptr, reinterpret_cast<void **>(&bytes)));
+	const auto value = [](size_t mip, size_t z, size_t row) {
+		return static_cast<unsigned char>(1 + 30 * mip + 4 * z + row);
+	};
+	for (UINT mip = 0; mip < task.textureLayouts.size(); ++mip) {
+		const auto &layout = task.textureLayouts[mip];
+		const UINT rows = task.textureRows[mip];
+		for (UINT z = 0; z < layout.Footprint.Depth; ++z)
+			for (UINT row = 0; row < rows; ++row)
+				memset(bytes + layout.Offset + UINT64{z * rows + row} * layout.Footprint.RowPitch,
+					value(mip, z, row), static_cast<size_t>(task.textureRowSizes[mip]));
+	}
+	upload->Unmap(0, nullptr);
+	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	List list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	for (UINT mip = 0; mip < task.textureLayouts.size(); ++mip) {
+		D3D12_TEXTURE_COPY_LOCATION from{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+		from.PlacedFootprint = task.textureLayouts[mip];
+		D3D12_TEXTURE_COPY_LOCATION to{texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+		to.SubresourceIndex = mip;
+		list.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+	}
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Transition = {texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	list.list->ResourceBarrier(1, &barrier);
+	task.readback = readback.Get();
+	DX12ResourceDumpGpuCopy::RecordReadbackPayload(list.list.Get(), task);
+	Check(list.list->Close());
+	ID3D12CommandList *lists[]{list.list.Get()};
+	queue->ExecuteCommandLists(1, lists);
+	Drain(device, queue.Get());
+	const auto dir = CreateAuditFixtureDirectory(L"bunny-volume-dds-", "create a volume DDS fixture");
+	DX12ResourceDumpFileWriter::TextViews textViews;
+	Require(DX12ResourceDumpFileWriter::MapAndWriteTask(dir.c_str(), &task, {}, textViews), "write a GPU 3D readback as DDS");
+	const auto file = dir / task.primaryFile;
+	DirectX::ScratchImage decoded;
+	Require(SUCCEEDED(DirectX::LoadFromDDSFile(file.c_str(), DirectX::DDS_FLAGS_NONE, nullptr, decoded)),
+		"read the volume DDS through DirectXTex");
+	const auto &metadata = decoded.GetMetadata();
+	Require(metadata.dimension == DirectX::TEX_DIMENSION_TEXTURE3D && metadata.depth == 5 && metadata.mipLevels == 3,
+		"DDS preserves volume dimension, depth and mips");
+	for (size_t mip = 0; mip < metadata.mipLevels; ++mip) {
+		for (size_t z = 0; z < (std::max)(size_t{1}, metadata.depth >> mip); ++z) {
+			const auto *image = decoded.GetImage(mip, 0, z);
+			Require(image && image->pixels, "all slices are present after decoding");
+			for (size_t row = 0; row < image->height; ++row)
+				Require(image->pixels[row * image->rowPitch + image->width - 1] == value(mip, z, row),
+					"volume DDS removes row padding and preserves depth slice order");
+		}
+	}
+}
+
+void TestFrameAnalysisBufferTextBudget()
+{
+	using Writer = DX12ResourceDumpFileWriter;
+	using namespace DX12AnalysisOptions;
+	const std::array<float, 4> data{1, 2, 3, 4};
+	DumpTask task;
+	task.sourceKind = DumpTaskSource::Descriptor;
+	task.desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	task.desc.Width = task.copyBytes = sizeof(data);
+	task.bufferFormats = Binary | Text;
+	task.binding.shaderRegister = 1;
+	auto sameView = task;
+	auto otherView = task;
+	otherView.binding.shaderRegister = 2;
+	auto textOnly = task;
+	textOnly.binding.shaderRegister = 3;
+	textOnly.bufferFormats = Text;
+	const auto dir = CreateAuditFixtureDirectory(L"bunny-text-budget-", "create a buffer text fixture");
+	Writer::TextViews textViews;
+	textViews.remainingSourceBytes = sizeof(data);
+	Writer::WriteMappedBindings(dir.c_str(), task, {&sameView, &otherView, &textOnly}, data.data(), textViews);
+	Require(!task.textFile.empty() && sameView.textFile == task.textFile && textViews.deferred == 1 &&
+		otherView.textFile.empty() && otherView.primaryFile == task.primaryFile &&
+		!textOnly.textFile.empty() && textOnly.primaryFile == textOnly.textFile,
+		"mixed-format capture reuses existing text, preserves raw aliases and honors explicit text-only output");
+	std::ifstream binary(dir / task.primaryFile, std::ios::binary);
+	std::array<float, 4> saved{};
+	binary.read(reinterpret_cast<char *>(saved.data()), sizeof(saved));
+	Require(binary && saved == data && std::filesystem::file_size(dir / task.primaryFile) == sizeof(data),
+		"the text budget preserves all original buffer bytes");
+}
+
+void TestFrameAnalysisReadbackBatches(ID3D12Device *device)
+{
+	constexpr size_t count = 67;
+	const auto source = Buffer(device, D3D12_HEAP_TYPE_UPLOAD, count * sizeof(UINT));
+	UINT *words = nullptr;
+	Check(source->Map(0, nullptr, reinterpret_cast<void **>(&words)));
+	for (UINT i = 0; i < count; ++i)
+		words[i] = 100 + i;
+	source->Unmap(0, nullptr);
+	std::vector<ComPtr<ID3D12Resource>> readbacks;
+	std::vector<DumpTask> tasks(count);
+	for (size_t i = 0; i < count; ++i) {
+		readbacks.push_back(Buffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(UINT)));
+		auto &task = tasks[i];
+		task.source = source.Get();
+		task.readback = readbacks.back().Get();
+		task.sourceOffset = i * sizeof(UINT);
+		task.copyBytes = sizeof(UINT);
+		task.ready = true;
+	}
+	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	bool ok = false, aborted = true;
+	Require(DX12ResourceDumpGpuCopy::ExecuteReadbackCopyTasks(device, queue.Get(), &tasks, &ok, &aborted) == count &&
+		ok && !aborted, "all tasks complete when split across multiple GPU readback batches");
+	const D3D12_RANGE noWrites{0, 0};
+	for (size_t i = 0; i < count; ++i) {
+		Check(readbacks[i]->Map(0, nullptr, reinterpret_cast<void **>(&words)));
+		const UINT saved = *words;
+		readbacks[i]->Unmap(0, &noWrites);
+		Require(saved == 100 + i, "readback batching preserves order and bytes including the final batch");
+	}
+}
+
 template<class Queue>
 void TestCollectorRestart()
 {
@@ -2758,11 +2908,54 @@ void TestCollectorRestart()
 	Require(!Queue::started.load() && !Queue::worker.joinable(), "collector joins its final worker");
 }
 
+void TestBarrierTextureRegistrationLifetime(ID3D12Device *device)
+{
+	using namespace DX12SubmittedTextureLayouts;
+	D3D12_HEAP_PROPERTIES heap{};
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC desc{};
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = desc.Height = 4;
+	desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+	desc.Format = DXGI_FORMAT_R8_UNORM;
+	ComPtr<ID3D12Resource> texture;
+	Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)));
+	Created(texture.Get(), desc, D3D12_BARRIER_LAYOUT_COPY_DEST, true);
+	Require(HasTextureHistory(texture.Get()), "texture creation registers native barrier history");
+	const auto queue = Queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	List list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+	Recording recording;
+	recording.Attach(list.list.Get());
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Transition = {texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	recording.Legacy(1, &barrier);
+	const HRESULT closed = list.list->Close();
+	Check(closed);
+	recording.Close(closed);
+	{
+		SubmissionScope scope;
+		ID3D12CommandList *lists[]{list.list.Get()};
+		scope.Submitted(queue.Get(), 1, lists);
+		const auto state = scope.Lookup(queue.Get(), texture.Get());
+		Require(state.kind == Kind::Legacy && state.legacy == D3D12_RESOURCE_STATE_COPY_SOURCE,
+			"legacy barriers publish the state for the registered native texture");
+	}
+	texture.Reset();
+	Require(!HasTextureHistory(barrier.Transition.pResource),
+		"releasing a texture removes its registration even while the journal retains its history");
+}
+
 void TestAsyncBarrierCollect(ID3D12Device *device)
 {
 	TestFrameAnalysisCaptureDefaults();
 	TestFrameAnalysisDumpHash();
 	TestFrameAnalysisDdsArray(device);
+	TestFrameAnalysisDdsVolume(device);
+	TestFrameAnalysisBufferTextBudget();
+	TestFrameAnalysisReadbackBatches(device);
 	TestAnalysisResourceLifetime(device);
 	const auto a = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);
 	const auto b = Buffer(device, D3D12_HEAP_TYPE_DEFAULT);
@@ -2806,6 +2999,7 @@ void TestAsyncBarrierCollect(ID3D12Device *device)
 	expectState(b.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
 	Require(references(a.Get()) == aRefs && references(b.Get()) == bRefs,
 		"balanced references for adjacent and separated transitions to the same resource");
+	TestBarrierTextureRegistrationLifetime(device);
 }
 
 void TestControllerFrameDispatch(IDXGISwapChain1 *chain)

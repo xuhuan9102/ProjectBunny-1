@@ -28,7 +28,8 @@ public:
 
 	static bool HasMultipleSurfaces(const DumpTask &task)
 	{
-		return task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+		return (task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+			task.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) &&
 			(task.desc.MipLevels > 1 || task.desc.DepthOrArraySize > 1);
 	}
 

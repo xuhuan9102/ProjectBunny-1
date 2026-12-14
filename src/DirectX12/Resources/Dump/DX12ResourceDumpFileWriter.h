@@ -83,7 +83,8 @@ static uint32_t HashDumpTaskData(const DumpTask &task, const void *mappedData)
 			hash = DX12ResourceDumpCore::HashBytes(hash, &task.textureRows[subresource], sizeof(task.textureRows[subresource]));
 			hash = DX12ResourceDumpCore::HashBytes(hash, &task.textureRowSizes[subresource], sizeof(task.textureRowSizes[subresource]));
 			const uint8_t *base = mapped + layout.Offset;
-			for (UINT row = 0; row < task.textureRows[subresource]; ++row) {
+			const UINT64 rows = UINT64{layout.Footprint.Depth} * task.textureRows[subresource];
+			for (UINT64 row = 0; row < rows; ++row) {
 				const uint8_t *src = base + static_cast<size_t>(row) * layout.Footprint.RowPitch;
 				hash = DX12ResourceDumpCore::HashBytes(hash, src, static_cast<size_t>(task.textureRowSizes[subresource]));
 			}
@@ -172,7 +173,14 @@ static std::wstring TextView(const DumpTask &task)
 	return view;
 }
 
-using TextViews = std::unordered_map<uint32_t, std::wstring>;
+struct TextViews
+{
+	std::unordered_map<uint32_t, std::wstring> layouts;
+	// A single binary buffer can have many text views. Limit the total
+	// source bytes formatted on the capture path when the raw file exists.
+	UINT64 remainingSourceBytes = 4ull * 1024 * 1024;
+	UINT64 deferred = 0;
+};
 
 static bool WritePrimaryFile(const wchar_t *path, const DumpTask &task, const void *mapped)
 {
@@ -206,17 +214,25 @@ static void WriteBindingFiles(const std::wstring &directory, const std::wstring 
 	}
 	if (!task.isTexture && (task.bufferFormats & Text)) {
 		std::wstring view = TextView(task);
-		auto [first, inserted] = textViews.try_emplace(fileHash, view);
+		auto [first, inserted] = textViews.layouts.try_emplace(fileHash, view);
 		std::wstring name = primaryName.substr(0, primaryName.rfind(L'.'));
 		if (!inserted && first->second != view)
 			name += L"-" + view;
 		name += L".txt";
 		const auto path = directory + name;
-		if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
-				!WriteBufferTextFile(path.c_str(), task, mapped)) {
-			DeleteFileW(path.c_str());
-			task.skipNote = "buffer_text_write_failed";
-			return;
+		if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+			if (task.bufferFormats & Binary) {
+				if (task.copyBytes > textViews.remainingSourceBytes) {
+					++textViews.deferred;
+					return;
+				}
+				textViews.remainingSourceBytes -= task.copyBytes;
+			}
+			if (!WriteBufferTextFile(path.c_str(), task, mapped)) {
+				DeleteFileW(path.c_str());
+				task.skipNote = "buffer_text_write_failed";
+				return;
+			}
 		}
 		task.textFile = name;
 		if (task.primaryFile.empty())

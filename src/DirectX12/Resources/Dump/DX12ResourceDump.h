@@ -661,6 +661,9 @@ static DX12FrameAnalysisDumpResult DumpCurrentFrameResources(const wchar_t *dir,
 		1,
 		readbackCopyOk ? 1 : 0, copiedTasks, copyFailedTasks, directMapTasks,
 		tasks.size(), duplicates);
+	if (textViews.deferred)
+		DX12FrameAnalysis::LogJsonFunc("BufferTextBudget", "\"text_views_deferred\":%llu",
+			static_cast<unsigned long long>(textViews.deferred));
 
 	for (DumpTask &task : duplicateTasks) {
 		if (DX12ResourceDump::IsDiscoveryDuplicateTask(task)) {

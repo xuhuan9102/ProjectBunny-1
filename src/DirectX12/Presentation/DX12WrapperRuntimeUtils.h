@@ -9,6 +9,7 @@
 #include "../ModRuntime/DX12CustomCompute.h"
 #include "../Runtime/DX12SubmitWakeTrace.h"
 #include "../Runtime/DX12GpuTimeline.h"
+#include "../Tracking/DX12SubmittedTextureLayouts.h"
 
 // Frame-boundary breadcrumb DX12MarkStage is declared in Core/Diag/DX12Diag.h
 // (TIMING: real store; RELEASE: inline no-op).
@@ -1194,7 +1195,8 @@ public:
 		DX12SimulateContext *runtimeState,
 		UINT numBarriers,
 		const D3D12_RESOURCE_BARRIER *barriers,
-		DX12CommandListHookSignatures::ResourceBarrier original, bool skipReadback)
+		DX12CommandListHookSignatures::ResourceBarrier original, bool skipReadback,
+		DX12SubmittedTextureLayouts::Recording &textureLayouts)
 	{
 		DX12_PROF_API_SCOPE(ResourceBarrier);
 		DX12_PROF_STAGE_BEGIN(ResourceBarrier);
@@ -1213,6 +1215,7 @@ public:
 		DX12_PROF_STAGE_BEGIN(BarrierCapture);
 		{
 			DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::BarrierCapture);
+			textureLayouts.Legacy(numBarriers, activeBarriers);
 			DX12CommandListRuntime::ObserveComputeResourceBarriers(runtimeState, numBarriers, activeBarriers);
 			DX12CommandListStateFlow::CaptureResourceBarrier(commandList, numBarriers, activeBarriers);
 		}

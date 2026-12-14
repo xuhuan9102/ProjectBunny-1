@@ -950,7 +950,6 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 
 		void STDMETHODCALLTYPE ResourceBarrier(UINT NumBarriers, const D3D12_RESOURCE_BARRIER *pBarriers) override
 		{
-			mTextureLayouts.Legacy(NumBarriers, pBarriers);
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::Barrier, NumBarriers);
 			const bool tracing = DX12Mcp::Tracing.load(std::memory_order_relaxed);
 			if ((tracing || DX12Mcp::LiveCaptureId.load(std::memory_order_relaxed)) && pBarriers) {
@@ -982,6 +981,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					DX12WrapperRuntimeUtils::UnwrapResourceBarrierArray(
 						pBarriers, NumBarriers, &unwrappedBarriers, &activeBarriers);
 				}
+				mTextureLayouts.Legacy(NumBarriers, activeBarriers);
 				DX12SubmitWakeTrace::CpuScope trace(DX12SubmitWakeTrace::CpuStage::BarrierForward);
 				if (!CanReadback())
 					mOrigResourceBarrier(mCommandList, NumBarriers, activeBarriers);
@@ -989,7 +989,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 					DX12ReadbackForwardBarriers(mCommandList, NumBarriers, activeBarriers, mOrigResourceBarrier);
 				return;
 			}
-			DX12WrapperRuntimeUtils::ResourceBarrier(mCommandList, &mRuntimeState, NumBarriers, pBarriers, mOrigResourceBarrier, !CanReadback());
+			DX12WrapperRuntimeUtils::ResourceBarrier(mCommandList, &mRuntimeState, NumBarriers,
+				pBarriers, mOrigResourceBarrier, !CanReadback(), mTextureLayouts);
 		}
 
 		void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *pCommandList) override

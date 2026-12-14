@@ -54,15 +54,16 @@ static bool CreateReadbackForTask(
 		return false;
 	}
 
-	// The bound DSV describes a view. The depth texture may have transitioned to
-	// DEPTH_READ, shader access, or another state by the time the frame is dumped.
-	if ((task->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
-		!DX12SubmittedTextureLayouts::HasTextureHistory(task->source)) {
-		if (!DX12GetResourceCurrentState(task->source, &task->sourceState, &task->stateKnown, nullptr)) {
+	// Resolve a current legacy state before entering the native submission scope.
+	// Enhanced layouts are resolved separately at the submit edge.
+	const bool depth = (task->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+	if (task->isTexture && (depth || !task->stateKnown) && !DX12SubmittedTextureLayouts::HasTextureHistory(task->source)) {
+		if (!DX12GetResourceCurrentState(task->source, &task->sourceState, &task->stateKnown, nullptr) || !task->stateKnown) {
 			task->binding.descriptor.hasCurrentState = false;
-			task->skipNote = "unknown_depth_resource_state";
+			task->skipNote = depth ? "unknown_depth_resource_state" : "unresolved_texture_layout";
 			return false;
 		}
+		task->needsBarrier = !(task->sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE);
 		task->binding.descriptor.currentState = task->sourceState;
 		task->binding.descriptor.hasCurrentState = task->stateKnown;
 	}
@@ -179,10 +180,6 @@ static bool FillDescriptorDumpTask(
 			task->skipNote = "multisampled_texture_not_supported";
 			return false;
 		}
-		if (task->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-			task->skipNote = "texture3d_not_supported";
-			return false;
-		}
 		D3D12_RESOURCE_DESC copyDesc = task->desc;
 		UINT subresourceCount = 0;
 		if (!DX12ResourceDumpSafetyUtils::TextureSubresourceCountForDump(
@@ -196,6 +193,10 @@ static bool FillDescriptorDumpTask(
 			if (SUCCEEDED(device->CheckFeatureSupport(
 					D3D12_FEATURE_FORMAT_INFO, &formatInfo, sizeof(formatInfo))) &&
 				formatInfo.PlaneCount > 1) {
+				if (task->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+					task->skipNote = "multiplane_texture3d_not_supported";
+					return false;
+				}
 				const UINT64 planeSubresources =
 					static_cast<UINT64>(subresourceCount) * formatInfo.PlaneCount;
 				if (planeSubresources == 0 ||

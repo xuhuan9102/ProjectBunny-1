@@ -106,7 +106,7 @@ static void RetireCopy(
 }
 
 static void RetireCopyBatch(
-	const std::vector<DumpTask*> &tasks,
+	std::span<DumpTask *const> tasks,
 	ID3D12GraphicsCommandList *commandList,
 	ID3D12CommandAllocator *allocator,
 	ID3D12Fence *fence,
@@ -308,7 +308,7 @@ static bool RecordReadbacks(const DX12SubmittedTextureLayouts::SubmissionScope &
 		if (task->isTexture) {
 			const State state = submission.Lookup(queue, task->source);
 			task->enhancedLayout = D3D12_BARRIER_LAYOUT_UNDEFINED;
-			if (state.kind == Kind::Unsafe) {
+			if (state.kind == Kind::Unsafe || (state.kind == Kind::Untracked && !task->stateKnown)) {
 				task->stateKnown = false;
 				task->skipNote = "unresolved_texture_layout";
 				task->ready = false;
@@ -523,7 +523,7 @@ static bool ExecuteCopyTask(
 static bool TryExecuteCopyBatch(
 	ID3D12Device *device,
 	ID3D12CommandQueue *queue,
-	const std::vector<DumpTask*> &eligibleTasks,
+	std::span<DumpTask *const> eligibleTasks,
 	bool *readbackOkOut,
 	bool *batchAbortedOut,
 	size_t *copiedOut)
@@ -670,57 +670,58 @@ static size_t ExecuteReadbackCopyTasks(
 	if (eligibleTasks.empty())
 		return DX12ResourceDumpPrepare::CountCopiedTasks(*tasks);
 
-	size_t batchCopied = 0;
-	if (TryExecuteCopyBatch(
-			device,
-			queue,
-			eligibleTasks,
-			readbackOkOut,
-			batchAbortedOut,
-			&batchCopied)) {
-		return batchCopied;
-	}
-
-	size_t eligible = 0;
-	size_t copied = 0;
-	for (size_t i = 0; i < tasks->size(); ++i) {
-		DumpTask &task = (*tasks)[i];
-		if (task.directMap || !task.ready || !task.readback)
-			continue;
-		eligible++;
-		if (DX12ResourceDumpGpuCopy::ExecuteCopyTask(device, queue, &task)) {
-			copied++;
+	constexpr size_t maxBatchTasks = 64;
+	constexpr UINT64 maxBatchBytes = 64ull << 20;
+	const auto all = std::span<DumpTask *const>(eligibleTasks);
+	size_t processed = 0;
+	size_t batches = 0;
+	bool ok = true;
+	bool aborted = false;
+	while (processed < all.size() && !aborted) {
+		size_t end = processed + 1;
+		UINT64 bytes = all[processed]->copyBytes;
+		while (end < all.size() && end - processed < maxBatchTasks && bytes < maxBatchBytes &&
+				all[end]->copyBytes <= maxBatchBytes - bytes) {
+			bytes += all[end]->copyBytes;
+			++end;
+		}
+		const auto batch = all.subspan(processed, end - processed);
+		bool batchOk = true;
+		++batches;
+		if (TryExecuteCopyBatch(device, queue, batch, &batchOk, &aborted, nullptr)) {
+			ok &= batchOk;
+			processed = end;
 			continue;
 		}
-
-		HRESULT removedHr = S_OK;
-		const bool deviceRemoved = DX12ResourceDumpGpuCopy::DeviceRemoved(device, &removedHr);
-		const bool timedOut = task.skipNote && !strcmp(task.skipNote, "copy_wait_timeout");
-		if (deviceRemoved || timedOut) {
-			const char *abortNote = deviceRemoved ?
-				"copy_aborted_device_removed" : "copy_aborted_wait_timeout";
-			for (size_t j = i + 1; j < tasks->size(); ++j) {
-				DumpTask &pending = (*tasks)[j];
-				if (!pending.directMap && pending.ready && pending.readback)
-					pending.skipNote = abortNote;
+		// A resource with an unprovable layout can reject recording. Retry this
+		// batch individually without resubmitting the completed copies.
+		for (; processed < end; ++processed) {
+			DumpTask *task = all[processed];
+			if (DX12ResourceDumpGpuCopy::ExecuteCopyTask(device, queue, task))
+				continue;
+			ok = false;
+			aborted = DeviceRemoved(device) ||
+				(task->skipNote && !strcmp(task->skipNote, "copy_wait_timeout"));
+			if (aborted) {
+				++processed;
+				break;
 			}
-			if (batchAbortedOut)
-				*batchAbortedOut = true;
-			DX12FrameAnalysis::LogJsonFunc("ResourceCopyBatchAborted",
-				"\"reason\":\"%s\",\"deviceHr\":\"0x%lx\",\"copied\":%zu,\"eligibleSeen\":%zu,\"tasks\":%zu",
-				abortNote, removedHr, copied, eligible, tasks->size());
-			break;
 		}
 	}
-
-	if (eligible == 0)
-		return DX12ResourceDumpPrepare::CountCopiedTasks(*tasks);
-
+	if (aborted) {
+		const char *note = DeviceRemoved(device) ? "copy_aborted_device_removed" : "copy_aborted_wait_timeout";
+		for (DumpTask *pending : all.subspan(processed))
+			pending->skipNote = note;
+		DX12FrameAnalysis::LogJsonFunc("ResourceCopyBatchAborted",
+			"\"reason\":\"%s\",\"processed\":%zu,\"tasks\":%zu", note, processed, all.size());
+	}
 	if (readbackOkOut)
-		*readbackOkOut = eligible == copied;
-	DX12FrameAnalysis::LogJsonFunc("ResourceCopyResultDetail",
-		"\"mode\":\"per_resource\",\"eligible\":%zu,\"copied\":%zu,\"failed\":%zu",
-		eligible, copied, eligible >= copied ? eligible - copied : 0);
+		*readbackOkOut = ok;
+	if (batchAbortedOut)
+		*batchAbortedOut = aborted;
+	DX12FrameAnalysis::LogJsonFunc("ResourceCopyBatchSummary",
+		"\"batches\":%zu,\"tasks\":%zu,\"max_tasks_per_batch\":%zu,\"target_bytes_per_batch\":%llu",
+		batches, all.size(), maxBatchTasks, static_cast<unsigned long long>(maxBatchBytes));
 	return DX12ResourceDumpPrepare::CountCopiedTasks(*tasks);
 }
 
