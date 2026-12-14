@@ -1547,7 +1547,7 @@ inline void DX12ProfilingText::PageTitle(
 	// Identify the measurement window so the rates can be read against its
 	// elapsed wall time.
 	e.Line("== page %d/%d %s == build %s | window %ld game frames / %.0f ms wall"
-		" | last present=%ld (+%ld generated presents) | flags=0x%llx | F11 next\n",
+		" | last present=%ld (+%ld without new graphics work) | flags=0x%llx | F11 next\n",
 		DX12ProfilingHud::PageNumber(mode), DX12ProfilingHud::kPageCount,
 		DX12ProfilingHud::ModeName(mode), kDX12BuildStamp.text,
 		static_cast<long>(window.frames), window.WindowMs(),
@@ -1562,21 +1562,15 @@ inline void DX12ProfilingText::PageTitle(
 inline void DX12ProfilingText::OverviewTitle(
 	Emitter &e, const DX12ProfilingWindow &window, UINT shownRows)
 {
-	char latest[32] = {};
-	char average[16] = {};
-	if (window.lastGameFrameIntervalUs > 0) {
-		const double interval = static_cast<double>(window.lastGameFrameIntervalUs);
-		_snprintf_s(latest, sizeof(latest), _TRUNCATE, "%.1f (%.2f ms)", 1000000.0 / interval, interval / 1000.0);
+	if (window.WindowMs() > 0.0) {
+		const double rate = 1000.0 / window.WindowMs();
+		e.Line("GAME FPS (est.) %.1f | FG/other presents %.1f/s | TOTAL presents %.1f/s | CPU stages may overlap\n",
+			window.frames * rate, window.extraPresents * rate, (window.frames + window.extraPresents) * rate);
 	} else {
-		strcpy_s(latest, "-");
+		e.Line("GAME FPS (est.) - | FG/other presents - | TOTAL presents - | CPU stages may overlap\n");
 	}
-	if (window.frames > 0 && window.WindowMs() > 0.0)
-		_snprintf_s(average, sizeof(average), _TRUNCATE, "%.1f",
-			static_cast<double>(window.frames) * 1000.0 / window.WindowMs());
-	else
-		strcpy_s(average, "-");
-	e.Line("GAME FPS %s | window avg %s | stage times are CPU wall samples and can overlap\n",
-		latest, average);
+	if (window.lastGameFrameIntervalUs > 0)
+		e.Line("Latest graphics-present interval: %.2f ms\n", window.lastGameFrameIntervalUs / 1000.0);
 
 	char ours[16] = {};
 	char all[16] = {};

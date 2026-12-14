@@ -995,7 +995,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *pCommandList) override
 		{
 			InvalidateIaSamples();
-			if (!mRuntimeState.recordedGraphicsWork && DX12RuntimeState::UsesRenderedRecordingClock()) {
+			if (!mRuntimeState.recordedGraphicsWork &&
+				(DX12RuntimeState::UsesRenderedRecordingClock() || DX12DiagProf::FrameTelemetryEnabled())) {
 				const auto *state = DX12CommandListRuntime::GetStatePtrFast(
 					static_cast<ID3D12GraphicsCommandList *>(DX12WrapperRuntimeUtils::UnwrapCommandList(pCommandList)));
 				if (state && state->recordedGraphicsWork)
@@ -1486,7 +1487,7 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		{
 			InvalidateIaSamples();
 			if (MaxCommandCount && !mRuntimeState.recordedGraphicsWork &&
-				DX12RuntimeState::UsesRenderedRecordingClock() &&
+				(DX12RuntimeState::UsesRenderedRecordingClock() || DX12DiagProf::FrameTelemetryEnabled()) &&
 				DX12ExecuteIndirectRuntime::HasGraphicsDraw(DX12WrapperRuntimeUtils::UnwrapCommandSignature(pCommandSignature)))
 				MarkRenderedGraphicsWork();
 			const auto gpu = MarkGpu(DX12GpuTimeline::Kind::ExecuteIndirect, MaxCommandCount, ArgumentBufferOffset, CountBufferOffset);
@@ -1904,7 +1905,8 @@ class GraphicsCommandListWrapper final : public ID3D12GraphicsCommandList10, pub
 		DX12GpuTimeline::RecordingPtr mGpuTimeline;
 		void MarkRenderedGraphicsWork()
 		{
-			if (!mRuntimeState.recordedGraphicsWork && DX12RuntimeState::UsesRenderedRecordingClock() &&
+			if (!mRuntimeState.recordedGraphicsWork &&
+				(DX12RuntimeState::UsesRenderedRecordingClock() || DX12DiagProf::FrameTelemetryEnabled()) &&
 				!DX12InternalReplayState::IsActive())
 				mRuntimeState.recordedGraphicsWork = true;
 		}

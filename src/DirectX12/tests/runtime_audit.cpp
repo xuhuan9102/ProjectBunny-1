@@ -1927,14 +1927,15 @@ void TestProfilingStageOverview()
 	};
 	DX12ProfilingWindow window;
 	window.frames = 2;
+	window.extraPresents = 2;
 	window.frameIntervalUs = 40000;
-	window.lastGameFrameIntervalUs = 10000;
+	window.lastGameFrameIntervalUs = 880;
 	char text[DX12ProfilingHud::kTextBytes] = {};
 	Require(DX12ProfilingText::Format(text, sizeof(text), DX12ProfilingHud::Mode::Overview,
 		window, rows, ARRAYSIZE(rows)) > 0, "format the performance overview");
 	const std::string_view report(text);
-	Require(report.find("GAME FPS 100.0 (10.00 ms) | window avg 50.0") != std::string_view::npos,
-		"report the latest frame rate and the rate across the sampling window");
+	Require(report.find("GAME FPS (est.) 50.0 | FG/other presents 50.0/s | TOTAL presents 100.0/s") != std::string_view::npos,
+		"game and extra-present rates use the same wall time, even with a sub-millisecond interval");
 	const auto draw = report.find("Graphics draw");
 	Require(draw != std::string_view::npos, "display the graphics stage before the ranked buckets");
 	const auto drawRow = report.substr(draw, report.find('\n', draw) - draw);
@@ -11877,6 +11878,10 @@ int main(int argc, char **argv)
 			TestHuntingKeyBindings();
 			TestHuntingActiveIaBuffers(device.Get());
 			return FinishGpuAudit(device.Get(), debug != nullptr);
+		}
+		if (argc == 2 && !strcmp(argv[1], "--profiling-overview")) {
+			TestProfilingStageOverview();
+			return 0;
 		}
 		if (argc != 1 && !benchmark && !(argc == 2 && !strcmp(argv[1], "--hunting-descriptors"))) {
 			fprintf(stderr, "Invalid DX12 audit arguments beginning with '%s'\n", argv[1]);

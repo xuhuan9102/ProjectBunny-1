@@ -782,7 +782,9 @@ public:
 		ID3D12CommandList *stackUnwrapped[8];
 		ID3D12CommandList *const *activeCommandLists = commandLists;
 		std::vector<ID3D12CommandList*> heapUnwrapped;
-		const bool trackRendered = DX12RuntimeState::UsesRenderedRecordingClock() && !DX12InternalReplayState::IsActive();
+		const bool renderedClock = DX12RuntimeState::UsesRenderedRecordingClock();
+		const bool frameTelemetry = DX12DiagProf::FrameTelemetryEnabled();
+		const bool trackRendered = (renderedClock || frameTelemetry) && !DX12InternalReplayState::IsActive();
 		bool submittedGraphics = false;
 		if (commandLists && numCommandLists) {
 			DX12_PROF_STAGE_SCOPE(QueueSubmitListUnwrap);
@@ -808,8 +810,12 @@ public:
 			activeCommandLists,
 			original ? original : DirectQueueExecuteCommandLists,
 			RegisterSubmittedCommandListDirect);
-		if (submittedGraphics)
-			DX12RuntimeState::MarkRenderedSubmission();
+		if (submittedGraphics) {
+			if (renderedClock)
+				DX12RuntimeState::MarkRenderedSubmission();
+			if (frameTelemetry)
+				DX12DiagProf::CountGraphicsSubmission();
+		}
 		DX12ModOnQueueSubmit();
 		DX12_PROF_ADD_US("Queue.wrapper_total", DX12_DIAG_ELAPSED_US(totalBegin));
 	}

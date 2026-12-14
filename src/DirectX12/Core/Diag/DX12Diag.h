@@ -203,6 +203,7 @@ struct DX12DiagFrameRecord
 	const char *api = nullptr;
 	void *swapChain = nullptr;
 	LONG64 frameIntervalUs = 0;
+	LONG64 presentIntervalUs = 0;
 	LONG64 outsideUs = 0;
 	LONG64 presentWallUs = 0;
 	LONG present = 0;
@@ -638,9 +639,15 @@ public:
 	{
 		LONGLONG enterQpc = 0;
 		LONG64 frameIntervalUs = 0;
+		LONG64 presentIntervalUs = 0;
 		LONG64 outsideUs = 0;
 		bool countsAsFrame = false;
 	};
+
+	static void CountGraphicsSubmission()
+	{
+		sGraphicsSubmissions.fetch_add(1, std::memory_order_release);
+	}
 
 	static FrameTiming FrameEnter()
 	{
@@ -649,17 +656,18 @@ public:
 
 		AcquireSRWLockExclusive(&sFrameLock);
 		const LONGLONG now = QpcNow();
-		const LONG workItems = DX12RuntimeState::FrameWorkItems();
-		const bool countsAsFrame = workItems != sLastFrameWorkItems;
-		sLastFrameWorkItems = workItems;
+		const auto stamp = sGraphicsSubmissions.load(std::memory_order_acquire);
+		const bool countsAsFrame = stamp != sLastGraphicsSubmission;
+		const LONG64 presentIntervalUs = sLastPresentEnterQpc ? DeltaUs(sLastPresentEnterQpc, now) : 0;
+		const LONG64 outsideUs = sLastPresentLeaveQpc ? DeltaUs(sLastPresentLeaveQpc, now) : 0;
+		LONG64 frameIntervalUs = 0;
 		if (countsAsFrame) {
-			sLastFrameIntervalUs = sLastPresentEnterQpc > 0 ?
-				DeltaUs(sLastPresentEnterQpc, now) : 0;
-			sLastOutsideUs = sLastPresentLeaveQpc > 0 ?
-				DeltaUs(sLastPresentLeaveQpc, now) : 0;
+			frameIntervalUs = sLastGamePresentQpc ? DeltaUs(sLastGamePresentQpc, now) : 0;
+			sLastGamePresentQpc = now;
+			sLastGraphicsSubmission = stamp;
 		}
 		sLastPresentEnterQpc = now;
-		const FrameTiming timing{now, sLastFrameIntervalUs, sLastOutsideUs, countsAsFrame};
+		const FrameTiming timing{now, frameIntervalUs, presentIntervalUs, outsideUs, countsAsFrame};
 		ReleaseSRWLockExclusive(&sFrameLock);
 		if (countsAsFrame && Enabled())
 			Count("Present.enter");
@@ -677,6 +685,7 @@ public:
 		record.swapChain = swapChain;
 		record.hr = static_cast<LONG>(hr);
 		record.frameIntervalUs = timing.frameIntervalUs;
+		record.presentIntervalUs = timing.presentIntervalUs;
 		record.outsideUs = timing.outsideUs;
 		record.presentWallUs = DeltaUs(timing.enterQpc, now);
 		record.present = DX12RuntimeState::GetPresentCount();
@@ -870,7 +879,8 @@ private:
 		}
 		if (!pulses.empty())
 			DX12DiagLog::WriteDirect(pulses.data(), pulses.size());
-		if (!force && sWindowFrames > 0) {
+		const LONG presents = sWindowFrames + sWindowExtraPresents;
+		if (!force && presents > 0) {
 			// The window is counted in frames, not milliseconds: only a fixed
 			// frame count makes two reports comparable and keeps `max` (a
 			// window maximum) stable. A wall-clock window held 15 frames at
@@ -886,12 +896,12 @@ private:
 			const bool framesReached =
 				sWindowFrames >= DX12ProfilingHud::kWindowFrames;
 			const bool fallbackReached =
-				sWindowFrames >= DX12ProfilingHud::kWindowMinFrames &&
+				presents >= DX12ProfilingHud::kWindowMinFrames &&
 				sWindowFrameIntervalUs >= DX12ProfilingHud::WindowFallbackUs();
 			if (!framesReached && !fallbackReached)
 				return;
 		}
-		if (sWindowFrames <= 0)
+		if (presents <= 0)
 			return;
 		EmitSummary();
 	}
@@ -903,16 +913,13 @@ private:
 		// joins the window totals: the game did nothing in it, and the interval
 		// and outside time it carries belong to the frame it was generated
 		// inside (see FrameEnter).
-		if (!record.countsAsFrame) {
+		if (record.countsAsFrame) {
+			++sWindowFrames;
+			sWindowLastFrame = record;
+		} else {
 			++sWindowExtraPresents;
-			sWindowPresentWallUs += record.presentWallUs;
-			if (record.presentWallUs > sWindowMaxPresentWallUs)
-				sWindowMaxPresentWallUs = record.presentWallUs;
-			sWindowLast = record;
-			return;
 		}
-		++sWindowFrames;
-		sWindowFrameIntervalUs += record.frameIntervalUs;
+		sWindowFrameIntervalUs += record.presentIntervalUs;
 		sWindowOutsideUs += record.outsideUs;
 		sWindowPresentWallUs += record.presentWallUs;
 		// The present-wall max is display-only (the HUD's frame block), which is
@@ -924,7 +931,6 @@ private:
 		if (frameWallUs > sWindowMaxFrameWallUs)
 			sWindowMaxFrameWallUs = frameWallUs;
 		sWindowLast = record;
-		sWindowLastFrame = record;
 	}
 
 	// --- summary emission (writer thread only) --------------------------------
@@ -982,9 +988,9 @@ private:
 	inline static SRWLOCK sFrameLock = SRWLOCK_INIT;
 	inline static LONG64 sLastPresentEnterQpc = 0;
 	inline static LONG64 sLastPresentLeaveQpc = 0;
-	inline static LONG64 sLastFrameIntervalUs = 0;
-	inline static LONG64 sLastOutsideUs = 0;
-	inline static LONG sLastFrameWorkItems = 0;
+	inline static LONG64 sLastGamePresentQpc = 0;
+	inline static std::atomic<UINT64> sGraphicsSubmissions{0};
+	inline static UINT64 sLastGraphicsSubmission = 0;
 
 	inline static LONG sWindowFrames = 0;
 	inline static LONG sWindowExtraPresents = 0;
@@ -2143,7 +2149,7 @@ inline void DX12DiagProf::EmitSummary()
 
 	// Checked before the report is built: BuildWindowReport consumes counters
 	// with reset side effects, so it must not run for an empty window.
-	if (sWindowFrames <= 0)
+	if (sWindowFrames + sWindowExtraPresents <= 0)
 		return;
 
 	// One report, two sinks. Building it first is what lets both see the same
@@ -2276,13 +2282,9 @@ inline UINT DX12DiagProf::BuildRankedRows(
 	do { if (DX12DiagProf::Enabled()) \
 		DX12DiagProf::AddCpuStage(category, stage, kind, items, us); } while (0)
 #define DX12_PROF_FRAME_DRAW() \
-	do { if (DX12DiagProf::Enabled()) { \
-		DX12RuntimeState::CountFrameWork(); \
-		DX12RuntimeState::IncrementFrameDraws(); } } while (0)
+	do { if (DX12DiagProf::Enabled()) DX12RuntimeState::IncrementFrameDraws(); } while (0)
 #define DX12_PROF_FRAME_DISPATCH() \
-	do { if (DX12DiagProf::Enabled()) { \
-		DX12RuntimeState::CountFrameWork(); \
-		DX12RuntimeState::IncrementFrameDispatches(); } } while (0)
+	do { if (DX12DiagProf::Enabled()) DX12RuntimeState::IncrementFrameDispatches(); } while (0)
 
 #define DX12_PROF_STAGE_SCOPE(stage) \
 	DX12DiagProf::Scope DX12_DIAG_JOIN(_diagScope_, __LINE__)("Stage." #stage)

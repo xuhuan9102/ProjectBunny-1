@@ -408,6 +408,7 @@ if(BUILD_TESTING AND DX12_AUDIT_TESTS)
     add_test(NAME dx12_native_palette_views COMMAND dx12_runtime_audit --native-palette-views)
     add_test(NAME dx12_hunting_descriptor_current COMMAND dx12_runtime_audit --hunting-descriptors)
     add_test(NAME dx12_hunting_focus COMMAND dx12_runtime_audit --hunting-ia-navigation)
+    add_test(NAME dx12_profiling_overview COMMAND dx12_runtime_audit --profiling-overview)
     add_test(NAME dx12_shader_regex_runtime COMMAND dx12_runtime_audit --shader-regex-runtime)
     add_test(NAME dx12_dxil_shader_regex COMMAND dx12_runtime_audit --dxil-shader-regex)
     add_test(NAME dx12_dxil_patch_cache COMMAND ${CMAKE_COMMAND}
